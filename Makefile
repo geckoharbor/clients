@@ -61,20 +61,23 @@ $(DEB): $(wildcard linux/*) $(wildcard lang/*.json) DesktopClient/openSUSE/gecko
 	mkdir -p $(OUT)
 	python3 tools/build_deb.py $(VERSION) $(DEB)
 
+# the .deb is signed once: the same .asc goes into the release and into the DesktopClient folder
+$(DEB).asc: $(DEB)
+	$(GPG) -o $(DEB).asc $(DEB)
+
 $(WINZIP): $(wildcard DesktopClient/Windows/*) $(wildcard DesktopClient/Windows/lang/*)
 	python3 tools/mkzip.py $(WINZIP) DesktopClient/Windows "GeckoHarbor-Backup-Windows-$(WIN_VERSION)"
 
 # the folder the NAS shares as DesktopClient: the scripts and READMEs here, with the RPM and the .deb added
-$(DCZIP): $(RPM) $(DEB) $(shell find DesktopClient -type f)
+$(DCZIP): $(RPM) $(DEB) $(DEB).asc $(shell find DesktopClient -type f)
 	test ! -e $(DCDIR) || { echo "$(DCDIR) is there from an earlier build: delete it first"; exit 1; }
 	cp -a DesktopClient $(DCDIR)
 	cp $(RPM) $(DCDIR)/openSUSE/
-	cp $(DEB) $(DCDIR)/Mint-Ubuntu/
-	$(GPG) -o $(DCDIR)/Mint-Ubuntu/$(notdir $(DEB)).asc $(DEB)
+	cp $(DEB) $(DEB).asc $(DCDIR)/Mint-Ubuntu/
 	python3 tools/mkzip.py $(DCZIP) $(DCDIR)
 
-release: test $(RPM) $(DEB) $(WINZIP) $(DCZIP)
-	cd $(OUT) && for f in $(notdir $(RPM)) $(notdir $(DEB)) $(notdir $(WINZIP)) $(notdir $(DCZIP)); do $(GPG) -o $$f.asc $$f; done
+release: test $(RPM) $(DEB) $(DEB).asc $(WINZIP) $(DCZIP)
+	cd $(OUT) && for f in $(notdir $(RPM)) $(notdir $(WINZIP)) $(notdir $(DCZIP)); do $(GPG) -o $$f.asc $$f; done
 	cd $(OUT) && sha256sum $(notdir $(RPM)) $(notdir $(DEB)) $(notdir $(WINZIP)) $(notdir $(DCZIP)) > SHA256SUMS && $(GPG) -o SHA256SUMS.asc SHA256SUMS
 	cd $(OUT) && gpg --homedir "$(SIGNING_GNUPGHOME)" --verify SHA256SUMS.asc SHA256SUMS
 	@echo "Release $(VERSION) in $(OUT):"; ls -1 $(OUT)

@@ -9,7 +9,7 @@ The programs that back up computers and phones to a [GeckoHarbor](https://geckoh
   NAS, and shows the NAS's alerts. Its source is in `android/`; the app itself is for GeckoHarbor accounts and
   is downloaded from the [portal](https://geckoharbor.com/portal/) (My NAS → Download the app).
 
-**Download:** the newest release is under [Releases](https://github.com/geckoharbor/desktop-backup/releases/latest).
+**Download:** the newest release is under [Releases](https://github.com/geckoharbor/clients/releases/latest).
 Your NAS also shares the clients itself, in the `DesktopClient` folder, while Desktop Backup is on.
 
 ## Install

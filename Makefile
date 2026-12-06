@@ -7,9 +7,14 @@
 #                     geckoharbor-backup-client_<version>_all.deb      (+ .asc)
 #                     GeckoHarbor-Backup-Windows-<windows version>.zip (+ .asc)
 #                     DesktopClient-<version>.zip                       (+ .asc): the folder the NAS shares
+#                     GeckoHarbor.apk                                   (+ .asc): the Android app, signed (below)
 #                     SHA256SUMS                                        (+ .asc)
 #   make flatpak-src   the Flatpak build folder (dist/flatpak); build it with flatpak-builder, see flatpak/README.md
 #   make android-test  the Android app's unit tests (needs the Android SDK, sdk.dir in android/local.properties)
+#   make android-apk   the app's release build, unsigned
+#   make android-sign  sign it with the GeckoHarbor app signing key: run it yourself, it asks for the key's password
+#                      (the APK keeps the fixed name GeckoHarbor.apk, so .../releases/latest/download/GeckoHarbor.apk
+#                      always gives the newest app)
 #
 # The versions: Version and Release in linux/geckoharbor-backup-client.spec (Linux, and the release), and
 # $GhVersion in DesktopClient/Windows/GeckoHarbor-Backup-Common.ps1 (Windows).
@@ -28,8 +33,10 @@ DEB = $(OUT)/geckoharbor-backup-client_$(VERSION)_all.deb
 WINZIP = $(OUT)/GeckoHarbor-Backup-Windows-$(WIN_VERSION).zip
 DCZIP = $(OUT)/DesktopClient-$(VERSION).zip
 DCDIR = dist/DesktopClient-$(VERSION)
+APK = $(OUT)/GeckoHarbor.apk
+APK_UNSIGNED = android/app/build/outputs/apk/release/app-release-unsigned.apk
 
-.PHONY: check test release flatpak-src android-test version
+.PHONY: check test release flatpak-src android-test android-apk android-sign version
 
 version:
 	@echo "Linux $(VERSION), Windows $(WIN_VERSION)"
@@ -77,8 +84,9 @@ $(DCZIP): $(RPM) $(DEB) $(DEB).asc $(shell find DesktopClient -type f)
 	python3 tools/mkzip.py $(DCZIP) $(DCDIR)
 
 release: test $(RPM) $(DEB) $(DEB).asc $(WINZIP) $(DCZIP)
-	cd $(OUT) && for f in $(notdir $(RPM)) $(notdir $(WINZIP)) $(notdir $(DCZIP)); do $(GPG) -o $$f.asc $$f; done
-	cd $(OUT) && sha256sum $(notdir $(RPM)) $(notdir $(DEB)) $(notdir $(WINZIP)) $(notdir $(DCZIP)) > SHA256SUMS && $(GPG) -o SHA256SUMS.asc SHA256SUMS
+	@test -f $(APK) || { echo "No signed app at $(APK): make android-apk, then run make android-sign yourself"; exit 1; }
+	cd $(OUT) && for f in $(notdir $(RPM)) $(notdir $(WINZIP)) $(notdir $(DCZIP)) GeckoHarbor.apk; do $(GPG) -o $$f.asc $$f; done
+	cd $(OUT) && sha256sum $(notdir $(RPM)) $(notdir $(DEB)) $(notdir $(WINZIP)) $(notdir $(DCZIP)) GeckoHarbor.apk > SHA256SUMS && $(GPG) -o SHA256SUMS.asc SHA256SUMS
 	cd $(OUT) && gpg --homedir "$(SIGNING_GNUPGHOME)" --verify SHA256SUMS.asc SHA256SUMS
 	@echo "Release $(VERSION) in $(OUT):"; ls -1 $(OUT)
 
@@ -87,3 +95,9 @@ flatpak-src:
 
 android-test:
 	cd android && ./gradlew testDebugUnitTest
+
+android-apk:
+	cd android && ./gradlew testDebugUnitTest assembleRelease
+
+android-sign: $(APK_UNSIGNED)
+	bash tools/sign_apk.sh $(APK_UNSIGNED) $(APK)

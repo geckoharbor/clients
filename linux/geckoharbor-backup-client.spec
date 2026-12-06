@@ -8,7 +8,7 @@
 
 Name:           geckoharbor-backup-client
 Version:        1.9
-Release:        1
+Release:        2
 Summary:        Back up your folders to a GeckoHarbor NAS
 License:        GPL-3.0-or-later
 URL:            https://geckoharbor.com
@@ -106,6 +106,9 @@ install -m0644 lang/*.json %{buildroot}%{_datadir}/geckoharbor-backup/lang/
 %{_datadir}/geckoharbor-backup
 
 %changelog
+* Sun Dec 06 2026 gumshoetech <gumshoetech@proton.me> - 1.9-2
+- No change to this package: the release also has the Android app
+  (GeckoHarbor.apk), signed with the GeckoHarbor app signing key
 * Sun Dec 06 2026 gumshoetech <gumshoetech@proton.me> - 1.9-1
 - Logs tab: every backup of this computer, newest first, with its time,
   what started it and the result

@@ -12,8 +12,8 @@ android {
         applicationId = "com.geckoharbor.photos"
         minSdk = 29                 // Android 10: scoped storage, MediaStore.setRequireOriginal, ACCESS_MEDIA_LOCATION
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.2.0"
+        versionCode = 5
+        versionName = "0.3.0"
     }
 
     buildTypes {

@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Name=GeckoHarbor Backup
+GenericName=Backup to your NAS
+GenericName[es]=Copia de seguridad en tu NAS
+GenericName[de]=Sicherung auf Ihr NAS
+GenericName[hi]=आपके NAS पर बैकअप
+Comment=Choose folders and files to back up to your GeckoHarbor NAS
+Comment[es]=Elige carpetas y archivos para copiar a tu NAS GeckoHarbor
+Comment[de]=Ordner und Dateien wählen, die auf Ihr GeckoHarbor-NAS gesichert werden
+Comment[hi]=अपने GeckoHarbor NAS पर बैकअप के लिए फ़ोल्डर और फ़ाइलें चुनें
+Exec=geckoharbor-backup-gui
+Icon=geckoharbor-backup
+Terminal=false
+Categories=Utility;Archiving;
+Keywords=backup;nas;geckoharbor;restore;
+Keywords[es]=copia;copia de seguridad;nas;geckoharbor;restaurar;
+Keywords[de]=Sicherung;Backup;nas;geckoharbor;wiederherstellen;
+Keywords[hi]=बैकअप;nas;geckoharbor;पुनर्स्थापना;
+StartupNotify=true

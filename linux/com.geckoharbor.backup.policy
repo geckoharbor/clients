@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>GeckoHarbor</vendor>
+  <vendor_url>https://geckoharbor.com</vendor_url>
+  <action id="com.geckoharbor.backup.mount">
+    <description>Connect your GeckoHarbor backup share</description>
+    <description xml:lang="es">Conectar tu recurso de copias de GeckoHarbor</description>
+    <description xml:lang="de">Ihre GeckoHarbor-Sicherungsfreigabe verbinden</description>
+    <description xml:lang="hi">अपना GeckoHarbor बैकअप शेयर कनेक्ट करें</description>
+    <message>GeckoHarbor Backup needs the administrator password to connect your NAS backup share and keep your NAS password safe.</message>
+    <message xml:lang="es">GeckoHarbor Backup necesita la contraseña de administrador para conectar tu recurso de copias del NAS y guardar tu contraseña del NAS de forma segura.</message>
+    <message xml:lang="de">GeckoHarbor Backup braucht das Administratorpasswort, um Ihre Sicherungsfreigabe auf dem NAS zu verbinden und Ihr NAS-Passwort sicher aufzubewahren.</message>
+    <message xml:lang="hi">आपके NAS बैकअप शेयर को कनेक्ट करने और आपका NAS पासवर्ड सुरक्षित रखने के लिए GeckoHarbor Backup को एडमिनिस्ट्रेटर पासवर्ड चाहिए।</message>
+    <icon_name>geckoharbor-backup</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/geckoharbor-backup/mount-helper</annotate>
+  </action>
+</policyconfig>

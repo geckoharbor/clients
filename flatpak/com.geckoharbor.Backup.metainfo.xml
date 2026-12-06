@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<component type="desktop-application">
+  <id>com.geckoharbor.Backup</id>
+  <name>GeckoHarbor Backup</name>
+  <summary>Back up your folders to a GeckoHarbor NAS</summary>
+  <summary xml:lang="de">Sichern Sie Ihre Ordner auf ein GeckoHarbor-NAS</summary>
+  <summary xml:lang="es">Copia tus carpetas a un NAS GeckoHarbor</summary>
+  <summary xml:lang="hi">अपने फ़ोल्डरों का GeckoHarbor NAS पर बैकअप लें</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <developer id="com.geckoharbor">
+    <name>gumshoetech</name>
+  </developer>
+  <description>
+    <p>GeckoHarbor Backup copies the folders and files you choose to your own share on a GeckoHarbor NAS and keeps that
+      copy the same as your folders. The NAS keeps a version after every backup, so changed or deleted files can be
+      brought back from the Restore window.</p>
+    <p>It runs fully sandboxed: it talks SMB to the NAS itself, keeps the NAS password in your desktop's password store,
+      and backs up at the times you choose while the tray icon runs. In English, Spanish, German or Hindi.</p>
+  </description>
+  <launchable type="desktop-id">com.geckoharbor.Backup.desktop</launchable>
+  <url type="homepage">https://geckoharbor.com</url>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="1.9-1" date="2026-12-06">
+      <description><p>Logs tab with every backup of this computer; Automatically run missed backups (off by default).</p></description>
+    </release>
+    <release version="1.8-1" date="2026-12-05">
+      <description><p>How to copy: never overwrite files, back up only (deleted files stay on the NAS), or keep in sync.</p></description>
+    </release>
+    <release version="1.7-2" date="2026-11-11">
+      <description><p>The icon's arrow points to the right; the window and tray icon use the app's own icon.</p></description>
+    </release>
+    <release version="1.7" date="2026-11-11">
+      <description><p>First Flatpak: SMB from inside the sandbox, without root or mounts.</p></description>
+    </release>
+  </releases>
+</component>

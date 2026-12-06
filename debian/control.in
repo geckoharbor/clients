@@ -1,0 +1,21 @@
+Package: geckoharbor-backup-client
+Version: @VERSION@
+Architecture: all
+Maintainer: gumshoetech <gumshoetech@proton.me>
+Installed-Size: @SIZE@
+Depends: bash, cifs-utils, rsync, pkexec | policykit-1, xdg-user-dirs, systemd, python3-pyqt6, libqt6svg6
+Recommends: zenity | kdialog, libnotify-bin, fonts-noto-core | fonts-deva
+Section: utils
+Priority: optional
+Homepage: https://geckoharbor.com
+Description: Back up your folders to a GeckoHarbor NAS
+ GeckoHarbor Backup copies the folders you choose (Documents, Pictures and so
+ on) to your own share on a GeckoHarbor NAS every day, and keeps that copy the
+ same as your folders. The NAS keeps a version after every backup, so changed
+ or deleted files can be brought back.
+ .
+ Open "GeckoHarbor Backup" from the application menu to connect to the NAS
+ and choose what to back up (folders and single files), what to skip and
+ when. A tray icon shows the state of the backup; hover over it to see
+ what's happening. In English, Spanish, German or Hindi, chosen at the first
+ start. For Linux Mint 22 and Ubuntu 24.04.

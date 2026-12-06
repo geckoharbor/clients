@@ -1,0 +1,9 @@
+[Unit]
+Description=GeckoHarbor Backup
+ConditionPathExists=%h/.config/geckoharbor-backup/config
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/geckoharbor-backup run
+Nice=10
+IOSchedulingClass=idle

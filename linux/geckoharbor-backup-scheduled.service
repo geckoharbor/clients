@@ -1,0 +1,9 @@
+[Unit]
+Description=GeckoHarbor Backup, scheduled (a late start counts as a missed backup)
+ConditionPathExists=%h/.config/geckoharbor-backup/config
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/geckoharbor-backup run --scheduled
+Nice=10
+IOSchedulingClass=idle

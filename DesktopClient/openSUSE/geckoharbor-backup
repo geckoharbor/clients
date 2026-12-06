@@ -1,0 +1,401 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# GeckoHarbor Desktop Backup client for Linux: openSUSE Tumbleweed and Leap (RPM),
+# Linux Mint and Ubuntu (.deb).
+#
+#   geckoharbor-backup run         back up now (Back up now)
+#   geckoharbor-backup run --scheduled   a scheduled backup (geckoharbor-backup.timer runs this)
+#   geckoharbor-backup catchup     run a missed backup when "Automatically run missed backups"
+#                                  is on and the NAS is reachable (geckoharbor-backup-catchup.timer)
+#   geckoharbor-backup status      show the settings and the last result
+#   geckoharbor-backup restore     where to find your files and versions
+#   geckoharbor-backup uninstall   remove the timer, mount and password (backups on the NAS stay)
+#
+# The chosen folders are copied with rsync into
+#   //<NAS>/Backup-<NAS user>/<this computer>/<folder>
+# and single files into .../<this computer>/Files/<their full path>. How they
+# are copied is MODE in the settings: sync (the default) keeps an exact copy,
+# files deleted here are deleted in the copy; add copies new and changed files
+# and never deletes; keep copies only files the NAS doesn't have yet and never
+# replaces or deletes one. While it runs,
+# ~/.local/state/geckoharbor-backup/status.json says how far it is (the tray
+# icon shows it). After
+# each completed backup the NAS keeps a read-only version (snapshot), so
+# older and deleted files can be brought back from the NAS.
+#
+# Missed backups: a scheduled time that passed while the computer was off,
+# asleep or offline is caught up once, when CATCHUP=1 (Automatically run missed
+# backups), as soon as the NAS is reachable; several missed times give one
+# backup, and a regular backup that is due covers them. With CATCHUP=0 (the
+# default) a missed time is only noted in the history. The latest scheduled
+# time covered is kept in ~/.local/state/geckoharbor-backup/schedule-state;
+# every backup and missed time is a line in history.jsonl there (the Logs tab).
+
+set -u
+VERSION="1.9"
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/geckoharbor-backup/config"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/geckoharbor-backup"
+LOG="$STATE_DIR/last.log"
+
+die() { echo "geckoharbor-backup: $*" >&2; exit 1; }
+
+[ -r "$CONF" ] || die "not installed (no $CONF). Run install.sh from the DesktopClient share of your NAS."
+# shellcheck source=/dev/null
+. "$CONF"
+: "${SERVER:?}" "${NAS_USER:?}" "${MOUNT:?}"
+[ -n "${FOLDERS+x}" ] || FOLDERS=()
+[ -n "${FILES+x}" ] || FILES=()
+[ -n "${EXCLUDES+x}" ] || EXCLUDES=()
+case "${MODE:-}" in add|keep) ;; *) MODE=sync ;; esac     # sync: an exact copy (also for settings from before 1.8)
+[ "${CATCHUP:-0}" = 1 ] || CATCHUP=0                      # missed backups: off unless chosen (also before 1.9)
+[ "${1:-}" = catchup ] || [ $(( ${#FOLDERS[@]} + ${#FILES[@]} )) -gt 0 ] || die "nothing to back up: choose folders or files in GeckoHarbor Backup"
+STATUS="$STATE_DIR/status.json"
+HISTORY="$STATE_DIR/history.jsonl"          # one line per backup or missed time, newest last (the Logs tab)
+SCHED_STATE="$STATE_DIR/schedule-state"     # HANDLED=<the latest scheduled time covered>
+HISTORY_KEEP=500
+GRACE=$((20 * 60))                          # a scheduled backup starting later than this after its time was missed
+NOW() { echo "${GH_NOW:-$(date +%s)}"; }    # GH_NOW: for testing only
+device() {  # this computer's folder on the NAS: its hostname, or linux-<machine id> when it has none of its own
+    local h; h=$(hostnamectl --static 2>/dev/null); [ -n "$h" ] || h=$(hostname -s 2>/dev/null || cat /etc/hostname)
+    h=${h%%.*}
+    case "${h,,}" in ""|localhost|linux|"(none)") h="linux-$(head -c 6 /etc/machine-id 2>/dev/null || echo pc)" ;; esac
+    printf '%s' "$h" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-63
+}
+DEVICE="${DEVICE:-$(device)}"
+TARGET="${GH_TARGET:-$MOUNT/$DEVICE}"      # GH_TARGET: for testing only
+
+# the language chosen in the window (English is built in): progress and notifications use it; the result
+# written to the NAS stays in English, for the NAS owner
+declare -A TR=()
+load_language() {
+    local code d f="" k v
+    code=$(cat "${XDG_CONFIG_HOME:-$HOME/.config}/geckoharbor-backup/language" 2>/dev/null)
+    [[ $code =~ ^[a-z]{2,3}$ && $code != en ]] || return 0
+    for d in "$(dirname "$(readlink -f "$0")")/lang" /usr/share/geckoharbor-backup/lang; do
+        [ -r "$d/$code.json" ] && { f="$d/$code.json"; break; }
+    done
+    [ -n "$f" ] && command -v python3 >/dev/null || return 0
+    while IFS= read -r -d '' k && IFS= read -r -d '' v; do TR[$k]=$v; done < <(python3 -I -c '
+import json, sys
+for k, v in json.load(open(sys.argv[1], encoding="utf-8")).items():
+    if not k.startswith("_") and v and "\0" not in k + v:
+        sys.stdout.buffer.write((k + "\0" + v + "\0").encode("utf-8"))' "$f" 2>/dev/null)
+}
+t() {  # t TEXT VALUE...: TEXT in the chosen language, with {0}, {1}... replaced by the values
+    local s=$1 i=0 a
+    [ -n "${EN:-}" ] || s=${TR[$1]-$1}           # EN=1: English (for the NAS)
+    shift
+    for a in "$@"; do s=${s//"{$i}"/"$a"}; i=$((i + 1)); done
+    printf '%s' "$s"
+}
+n() {  # n COUNT SINGULAR PLURAL: SINGULAR or PLURAL (with the count as {0})
+    if [ "$1" -eq 1 ]; then t "$2" "$1"; else t "$3" "$1"; fi
+}
+what() {  # what folders files: "2 folders and 1 file"
+    local a="" b=""
+    [ "$1" -gt 0 ] && a=$(n "$1" "1 folder" "{0} folders")
+    [ "$2" -gt 0 ] && b=$(n "$2" "1 file" "{0} files")
+    if [ -n "$a" ] && [ -n "$b" ]; then t "{0} and {1}" "$a" "$b"; else printf '%s' "$a$b"; fi
+}
+
+json_str() {  # JSON string from any text
+    local s=${1//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\n'/ }
+    s=${s//$'\r'/ }
+    s=${s//$'\t'/ }
+    printf '"%s"' "$s"
+}
+
+client_id() {  # "opensuse" on openSUSE, "linux" elsewhere (Mint, Ubuntu)
+    local ID="" ID_LIKE=""
+    # shellcheck source=/dev/null
+    . /etc/os-release 2>/dev/null
+    case " $ID $ID_LIKE " in *suse*) printf opensuse ;; *) printf linux ;; esac
+}
+
+os_name() {
+    local PRETTY_NAME=""
+    # shellcheck source=/dev/null
+    . /etc/os-release 2>/dev/null
+    printf '%s' "${PRETTY_NAME:-Linux}"
+}
+
+write_status() {  # result started finished files bytes errors message
+    local folders="" f
+    for f in "${FOLDERS[@]}"; do folders+="${folders:+,}$(json_str "$(basename "$f")")"; done
+    [ ${#FILES[@]} -gt 0 ] && folders+="${folders:+,}$(json_str "Files (${#FILES[@]})")"
+    local tmp="$TARGET/.geckoharbor-backup.json.tmp"
+    printf '{"client":"%s","client_version":%s,"os":%s,"device":%s,"user":%s,"result":%s,"started":%s,"finished":%s,"files_copied":%s,"bytes":%s,"errors":%s,"message":%s,"folders":[%s],"mode":%s}\n' \
+        "$(client_id)" "$(json_str "$VERSION")" "$(json_str "$(os_name)")" "$(json_str "$DEVICE")" "$(json_str "$USER")" \
+        "$(json_str "$1")" "$2" "$3" "$4" "$5" "$6" "$(json_str "$7")" "$folders" "$(json_str "$MODE")" > "$tmp" 2>/dev/null &&
+        mv -f "$tmp" "$TARGET/.geckoharbor-backup.json" 2>/dev/null
+}
+
+history_add() {  # trigger result started finished files bytes errors message [slot]: one line for the Logs tab
+    mkdir -p "$STATE_DIR"
+    printf '{"device":%s,"trigger":%s,"result":%s,"started":%s,"finished":%s,"files":%s,"bytes":%s,"errors":%s,"message":%s,"slot":%s}\n' \
+        "$(json_str "$DEVICE")" "$(json_str "$1")" "$(json_str "$2")" "${3:-null}" "${4:-null}" "${5:-0}" "${6:-0}" "${7:-0}" \
+        "$(json_str "$8")" "${9:-null}" >> "$HISTORY" 2>/dev/null || return 0
+    if [ "$(wc -l < "$HISTORY")" -gt $((HISTORY_KEEP + 50)) ]; then
+        tail -n "$HISTORY_KEEP" "$HISTORY" > "$HISTORY.tmp" && mv -f "$HISTORY.tmp" "$HISTORY"
+    fi
+}
+
+prev_slot() {  # the latest scheduled time at or before $1 (empty for "only when I click Back up now")
+    local now=$1 day h every
+    day=$(date -d "@$now" +%F)
+    case "${SCHEDULE:-daily}" in
+        manual) return ;;
+        hourly) every=${EVERY_HOURS:-4}; [[ $every =~ ^[0-9]+$ && $every -ge 1 ]] || every=4
+                h=$(date -d "@$now" +%-H); date -d "$day $((h - h % every)):00" +%s ;;   # like 00/N: from midnight
+        *) local t; t=$(date -d "$day ${TIME:-12:30}" +%s)
+           [ "$t" -le "$now" ] || t=$(date -d "$(date -d "@$((now - 86400))" +%F) ${TIME:-12:30}" +%s)
+           echo "$t" ;;
+    esac
+}
+
+handled_slot() {  # the latest scheduled time covered; the first time, the latest one now (nothing is caught up then)
+    local h=""
+    [ -r "$SCHED_STATE" ] && h=$(sed -n 's/^HANDLED=\([0-9]*\)$/\1/p' "$SCHED_STATE" | head -1)
+    if [ -z "$h" ]; then h=$(prev_slot "$(NOW)"); h=${h:-0}; set_handled "$h"; fi
+    echo "$h"
+}
+
+set_handled() {  # never backwards
+    local cur=""
+    [ -r "$SCHED_STATE" ] && cur=$(sed -n 's/^HANDLED=\([0-9]*\)$/\1/p' "$SCHED_STATE" | head -1)
+    [ -n "$cur" ] && [ "$cur" -ge "$1" ] && return 0
+    mkdir -p "$STATE_DIR" && printf 'HANDLED=%s\n' "$1" > "$SCHED_STATE.tmp" && mv -f "$SCHED_STATE.tmp" "$SCHED_STATE"
+}
+
+clock() { date -d "@$1" '+%Y-%m-%d %H:%M'; }
+
+notify() {
+    command -v notify-send >/dev/null && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] &&
+        notify-send -a "GeckoHarbor Backup" -i drive-harddisk "$1" "$2" 2>/dev/null
+    return 0
+}
+
+progress() {  # state item index total files bytes errors message [result finished]: for the tray icon and the window
+    local tmp="$STATUS.tmp"
+    printf '{"state":%s,"item":%s,"index":%s,"total":%s,"files":%s,"bytes":%s,"errors":%s,"message":%s,"started":%s,"updated":%s,"result":%s,"finished":%s,"pid":%s}\n' \
+        "$(json_str "$1")" "$(json_str "$2")" "$3" "$4" "$5" "$6" "$7" "$(json_str "$8")" "${STARTED:-null}" "$(date +%s)" \
+        "$(json_str "${9:-}")" "${10:-null}" "$$" > "$tmp" 2>/dev/null && mv -f "$tmp" "$STATUS"
+}
+
+sync_one() {  # rsync source/ dest/ (or a files list), counting files as they're copied; sets RC
+    local line last=$SECONDS
+    while IFS= read -r line; do
+        case $line in
+            "+ "*/) ;;                                                  # a folder
+            "+ "*) FILES_N=$((FILES_N + 1))
+                   if [ $((SECONDS - last)) -ge 1 ]; then last=$SECONDS; progress running "$ITEM" "$IDX" "$TOTAL" "$FILES_N" "$BYTES_N" "$ERRORS" "$(t "Copying {0}" "${line#+ }")"; fi ;;
+            "Total transferred file size: "*) local b=${line#Total transferred file size: }; b=${b%% *}; BYTES_N=$((BYTES_N + ${b//,/})) ;;
+            "rc="*) RC=${line#rc=} ;;
+            *) echo "$line" >> "$LOG" ;;
+        esac
+    done < <(rsync "$@" --out-format='+ %n' --stats --no-human-readable 2>>"$LOG"; echo "rc=$?")
+}
+
+do_run() {  # [trigger: manual (the default), scheduled or catch-up]
+    TRIGGER=${1:-manual}
+    mkdir -p "$STATE_DIR"
+    exec 9>"$STATE_DIR/lock"
+    if ! flock -n 9; then
+        [ "$TRIGGER" = manual ] && die "a backup is already running"
+        exit 0                                       # a scheduled or catch-up backup: the running one covers it
+    fi
+    SLOT=$(prev_slot "$(NOW)")                       # the scheduled time this backup covers when it completes
+    : > "$LOG"
+    load_language
+    STARTED=$(date +%s)
+    TOTAL=$(( ${#FOLDERS[@]} + (${#FILES[@]} > 0 ? 1 : 0) ))
+    FILES_N=0 BYTES_N=0 ERRORS=0 IDX=0 ITEM=""
+    progress connecting "" 0 "$TOTAL" 0 0 0 "$(t "Connecting to {0}" "$SERVER")"
+    # touching the mount point starts the automount; give the network a moment after resume
+    local i
+    for i in 1 2 3 4 5 6; do
+        [ -n "${GH_TARGET:-}" ] && break
+        ls "$MOUNT" >/dev/null 2>&1 && mountpoint -q "$MOUNT" && break
+        sleep 10
+    done
+    if [ -z "${GH_TARGET:-}" ] && ! mountpoint -q "$MOUNT"; then
+        echo "The NAS share //$SERVER/Backup-$NAS_USER isn't reachable." | tee -a "$LOG"
+        progress idle "" 0 "$TOTAL" 0 0 0 "$(t "The NAS {0} wasn't reachable" "$SERVER")" unreachable "$(date +%s)"
+        history_add "$TRIGGER" unreachable "$STARTED" "$(date +%s)" 0 0 0 "$(t "The NAS {0} wasn't reachable" "$SERVER")" "${SLOT:-}"
+        notify "$(t "Backup didn't run")" "$(t "The NAS {0} isn't reachable. It is tried again at the next scheduled time." "$SERVER")"
+        exit 2
+    fi
+    mkdir -p "$TARGET" || die "can't write to $TARGET"
+    write_status running "$STARTED" null 0 0 0 "Backing up"
+
+    local ex=(--exclude='.cache/' --exclude='.Trash-*/' --exclude='*.tmp' --exclude='*~' --exclude='.~lock.*#'
+              --exclude='node_modules/' --exclude='.local/share/Trash/') p
+    for p in "${EXCLUDES[@]}"; do ex+=(--exclude="$p"); done
+    # how: sync deletes in the copy what is gone here (or skipped now); keep never replaces a file the NAS has
+    local how=()
+    case $MODE in sync) how=(--delete --delete-excluded) ;; keep) how=(--ignore-existing) ;; esac
+    local failed=0 skipped="" msg="" lmsg="" f name
+    for f in "${FOLDERS[@]}"; do
+        IDX=$((IDX + 1)); name=$(basename "$f"); ITEM=$name
+        progress running "$ITEM" "$IDX" "$TOTAL" "$FILES_N" "$BYTES_N" "$ERRORS" "$(t "Backing up {0}" "$name")"
+        if [ ! -d "$f" ]; then
+            # never mirror a missing folder: that would empty its copy on the NAS
+            skipped+=" $name"; ERRORS=$((ERRORS + 1)); continue
+        fi
+        echo "== $f -> $TARGET/$name" >> "$LOG"
+        # -rt: files and times (the share keeps no Linux owners or permissions); --modify-window: SMB time resolution
+        RC=1
+        sync_one -rt "${how[@]}" --modify-window=2 "${ex[@]}" "$f/" "$TARGET/$name/"
+        case $RC in
+            0) ;;
+            23|24) ERRORS=$((ERRORS + 1)) ;;                 # some files couldn't be read, or vanished: partial
+            *) failed=1; msg="rsync stopped with code $RC on $name"; lmsg=$(t "rsync stopped with code {0} on {1}" "$RC" "$name"); break ;;
+        esac
+    done
+    if [ "$failed" = 0 ] && [ ${#FILES[@]} -gt 0 ]; then
+        # single files: under Files/ with their full path (so two notes.txt don't collide), kept in step with the list
+        IDX=$((IDX + 1)); ITEM="Files"
+        progress running "$ITEM" "$IDX" "$TOTAL" "$FILES_N" "$BYTES_N" "$ERRORS" "$(n ${#FILES[@]} "Backing up 1 file" "Backing up {0} files")"
+        local list; list=$(mktemp)
+        declare -A keep=()
+        for f in "${FILES[@]}"; do
+            if [ -f "$f" ]; then printf '%s\n' "$f" >> "$list"; keep["${f#/}"]=1
+            else skipped+=" $(basename "$f")"; ERRORS=$((ERRORS + 1)); keep["${f#/}"]=1; fi   # missing: keep its copy
+        done
+        mkdir -p "$TARGET/Files"
+        RC=0
+        local once=(); [ "$MODE" = keep ] && once=(--ignore-existing)
+        [ -s "$list" ] && sync_one -t "${once[@]}" --files-from="$list" --modify-window=2 / "$TARGET/Files/"
+        rm -f "$list"
+        case $RC in 0) ;; 23|24) ERRORS=$((ERRORS + 1)) ;; *) failed=1; msg="rsync stopped with code $RC on your files"; lmsg=$(t "rsync stopped with code {0} on your files" "$RC") ;; esac
+        if [ "$failed" = 0 ] && [ "$MODE" = sync ]; then     # files taken off the list: remove their copies
+            local rel
+            while IFS= read -r -d '' rel; do
+                rel=${rel#"$TARGET/Files/"}
+                [ -n "${keep[$rel]+x}" ] || rm -f -- "$TARGET/Files/$rel"
+            done < <(find "$TARGET/Files" -type f -print0)
+            find "$TARGET/Files" -mindepth 1 -type d -empty -delete 2>/dev/null
+        fi
+    fi
+    local finished result
+    finished=$(date +%s)
+    if [ "$failed" = 1 ]; then result=failed
+    elif [ "$ERRORS" -gt 0 ]; then
+        result=partial; msg="Some files weren't copied${skipped:+ (missing:$skipped)}; see $LOG"
+        if [ -n "$skipped" ]; then lmsg=$(t "Some files weren't copied (missing: {0}); see {1}" "${skipped# }" "$LOG")
+        else lmsg=$(t "Some files weren't copied; see {0}" "$LOG"); fi
+    else
+        result=ok; lmsg=$(t "Backup complete: {0}" "$(what ${#FOLDERS[@]} ${#FILES[@]})")
+        msg="Backed up $(EN=1 what ${#FOLDERS[@]} ${#FILES[@]})"        # the NAS copy in English
+    fi
+    write_status "$result" "$STARTED" "$finished" "$FILES_N" "$BYTES_N" "$ERRORS" "$msg"
+    progress idle "" "$IDX" "$TOTAL" "$FILES_N" "$BYTES_N" "$ERRORS" "${lmsg:-$msg}" "$result" "$finished"
+    echo "$result: $msg ($FILES_N files, $BYTES_N bytes copied)" | tee -a "$LOG"
+    history_add "$TRIGGER" "$result" "$STARTED" "$finished" "$FILES_N" "$BYTES_N" "$ERRORS" "${lmsg:-$msg}" "${SLOT:-}"
+    # a backup that copied (even partly) covers the scheduled times up to its start, missed ones included
+    [ "$result" != failed ] && [ -n "${SLOT:-}" ] && set_handled "$SLOT"
+    case $result in
+        failed) notify "$(t "The backup failed")" "${lmsg:-$msg}" ;;
+        partial) notify "$(t "The backup was incomplete")" "${lmsg:-$msg}" ;;
+    esac
+    [ "$result" = failed ] && exit 1
+    exit 0
+}
+
+do_scheduled() {  # the timer: on time, a regular backup; late (after being off or asleep), a missed one
+    local now prev handled
+    now=$(NOW); prev=$(prev_slot "$now")
+    [ -n "$prev" ] || exit 0                         # only when I click Back up now
+    handled=$(handled_slot)
+    if [ $((now - prev)) -le $GRACE ]; then do_run scheduled; fi
+    [ "$prev" -gt "$handled" ] || exit 0             # already covered (by a catch-up or another backup)
+    missed "$prev"
+}
+
+missed() {  # a scheduled time passed without a backup: catch it up, or only note it
+    if [ "$CATCHUP" = 1 ]; then do_run catch-up; fi
+    load_language
+    history_add missed skipped null "$(NOW)" 0 0 0 "$(t "The backup due at {0} didn't run (this computer was off, asleep or offline). Automatically run missed backups is off." "$(clock "$1")")" "$1"
+    set_handled "$1"
+    exit 0
+}
+
+do_catchup() {  # geckoharbor-backup-catchup.timer: after start-up and every few minutes
+    [ "$CATCHUP" = 1 ] || exit 0
+    [ $(( ${#FOLDERS[@]} + ${#FILES[@]} )) -gt 0 ] || exit 0
+    local now prev handled
+    now=$(NOW); prev=$(prev_slot "$now")
+    [ -n "$prev" ] || exit 0
+    handled=$(handled_slot)
+    [ "$prev" -gt "$handled" ] || exit 0             # nothing missed
+    [ $((now - prev)) -gt $GRACE ] || exit 0         # the regular backup is due now: it covers the missed ones
+    if [ -z "${GH_TARGET:-}" ]; then                 # only when the NAS is reachable; otherwise try again later
+        timeout 30 ls "$MOUNT" >/dev/null 2>&1 && mountpoint -q "$MOUNT" || exit 0
+    fi
+    do_run catch-up
+}
+
+do_status() {
+    echo "GeckoHarbor Desktop Backup $VERSION"
+    echo "NAS:      //$SERVER/Backup-$NAS_USER (as $NAS_USER), mounted at $MOUNT"
+    echo "Computer: $DEVICE"
+    [ "$CATCHUP" = 1 ] && echo "Missed:   run automatically" || echo "Missed:   not run (noted in the history)"
+    case $MODE in keep) echo "How:      never overwrite (only files the NAS doesn't have yet)" ;;
+                  add) echo "How:      back up only (deleted files stay on the NAS)" ;;
+                  *) echo "How:      keep in sync (an exact copy)" ;; esac
+    printf "Folders: "; printf " %s" "${FOLDERS[@]}"; echo
+    [ ${#FILES[@]} -gt 0 ] && { printf "Files:   "; printf " %s" "${FILES[@]}"; echo; }
+    systemctl --user list-timers geckoharbor-backup.timer --no-pager 2>/dev/null | sed -n '1,2p'
+    if [ -r "$TARGET/.geckoharbor-backup.json" ]; then
+        echo "Last:     $(cat "$TARGET/.geckoharbor-backup.json")"
+    elif [ -r "$LOG" ]; then
+        echo "Last log: $(tail -1 "$LOG")"
+    fi
+}
+
+do_restore() {
+    cat <<EOF
+Your files are copied to //$SERVER/Backup-$NAS_USER/$DEVICE
+(on this computer: $TARGET).
+
+  - The newest copy: open $TARGET in the file manager and copy files back.
+  - Older versions and deleted files: the NAS keeps a version after every
+    backup. From Windows use "Previous versions" on the share; from Linux ask
+    the NAS owner, or open the share's versions in the NAS's File Manager
+    (pool folder Backup-$NAS_USER, .snapshots).
+EOF
+}
+
+do_uninstall() {
+    if [ -x /usr/libexec/geckoharbor-backup/mount-helper ]; then      # installed from the RPM
+        systemctl --user disable --now geckoharbor-backup.timer 2>/dev/null
+        rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/geckoharbor-backup.timer.d"
+        pkexec /usr/libexec/geckoharbor-backup/mount-helper remove >/dev/null
+        rm -f "$CONF"
+        echo "Removed from this PC. Your backups stay on the NAS. Uninstall the package geckoharbor-backup-client to remove the program."
+        return
+    fi
+    systemctl --user disable --now geckoharbor-backup.timer geckoharbor-backup-catchup.timer 2>/dev/null
+    rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/geckoharbor-backup."{service,timer} \
+          "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/geckoharbor-backup-catchup."{service,timer}
+    systemctl --user daemon-reload 2>/dev/null
+    local unit; unit=$(systemd-escape --path --suffix=automount "$MOUNT")
+    echo "Removing the mount and the saved password (needs sudo):"
+    sudo systemctl disable --now "$unit" "${unit%.automount}.mount" 2>/dev/null
+    sudo rm -f "/etc/systemd/system/$unit" "/etc/systemd/system/${unit%.automount}.mount" "/etc/geckoharbor-backup/$USER.cred"
+    sudo systemctl daemon-reload
+    rm -f "$CONF" "$HOME/.local/bin/geckoharbor-backup"
+    echo "Uninstalled. Your backups and their versions stay on the NAS."
+}
+
+case "${1:-}" in
+    run) if [ "${2:-}" = --scheduled ]; then do_scheduled; else do_run manual; fi ;;
+    catchup) do_catchup ;;
+    status) do_status ;;
+    restore) do_restore ;;
+    uninstall) do_uninstall ;;
+    --version) echo "$VERSION" ;;
+    *) sed -n '3,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

@@ -1,0 +1,120 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# GeckoHarbor Backup: the only part that runs as root, started through pkexec
+# (polkit asks for the administrator password). It works for the user who
+# started it (PKEXEC_UID), never for a user named in the arguments.
+#
+#   mount-helper setup SERVER NAS_USER     (NAS password on stdin, first line)
+#   mount-helper versions SERVER NAS_USER  (uses the saved NAS password)
+#   mount-helper remove
+#
+# setup saves the NAS password where only root can read it, writes a
+# systemd mount + automount for //SERVER/Backup-NAS_USER at
+# /mnt/geckoharbor/<user>, and checks that the share opens. It also adds the
+# read-only share of earlier versions, //SERVER/Backup-NAS_USER-versions, at
+# /mnt/geckoharbor/<user>-versions (for Restore); versions adds only that one,
+# for computers that connected before it existed.
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+uid=${PKEXEC_UID:-${GH_TEST_UID:-}}
+[ -n "$uid" ] && [ "$uid" != 0 ] || { echo "Start this through geckoharbor-backup-setup." >&2; exit 64; }
+user=$(id -nu "$uid") || exit 64
+gid=$(id -g "$uid")
+mount="/mnt/geckoharbor/$user"
+unit=$(systemd-escape --path "$mount")
+vmount="/mnt/geckoharbor/$user-versions"
+vunit=$(systemd-escape --path "$vmount")
+cred="/etc/geckoharbor-backup/$user.cred"
+
+write_units() {  # where what unit options description
+    cat > "/etc/systemd/system/$3.mount" <<EOF
+# GeckoHarbor Backup for $user (made by geckoharbor-backup-setup)
+[Unit]
+Description=$5
+After=network-online.target
+Wants=network-online.target
+
+[Mount]
+What=$2
+Where=$1
+Type=cifs
+Options=credentials=$cred,uid=$uid,gid=$gid,$4,noperm,iocharset=utf8,_netdev
+TimeoutSec=30
+EOF
+    cat > "/etc/systemd/system/$3.automount" <<EOF
+# GeckoHarbor Backup for $user (made by geckoharbor-backup-setup)
+[Unit]
+Description=$5 (mounted when used)
+
+[Automount]
+Where=$1
+TimeoutIdleSec=600
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    mkdir -p "$1"
+}
+
+setup_versions() {  # server nasuser: the read-only share of earlier versions
+    systemctl stop "$vunit.automount" "$vunit.mount" 2>/dev/null || true
+    write_units "$vmount" "//$1/Backup-$2-versions" "$vunit" "ro,file_mode=0400,dir_mode=0500" "Earlier versions of the GeckoHarbor backups of $user"
+    systemctl daemon-reload
+    systemctl enable --now "$vunit.automount" >/dev/null 2>&1
+    timeout 40 ls "$vmount" >/dev/null 2>&1 && mountpoint -q "$vmount"
+}
+
+case "${1:-}" in
+setup)
+    server=${2:-} nasuser=${3:-}
+    [[ "$server" =~ ^[A-Za-z0-9.:-]{1,253}$ ]] || { echo "Bad NAS name" >&2; exit 65; }
+    [[ "$nasuser" =~ ^[a-z][a-z0-9_-]{0,23}$ ]] || { echo "Bad NAS user" >&2; exit 65; }
+    IFS= read -r password || true
+    [ -n "$password" ] || { echo "No password" >&2; exit 65; }
+    umask 077
+    mkdir -p /etc/geckoharbor-backup
+    chmod 700 /etc/geckoharbor-backup
+    printf 'username=%s\npassword=%s\n' "$nasuser" "$password" > "$cred.new"
+    chmod 600 "$cred.new"
+    mv -f "$cred.new" "$cred"
+    umask 022
+    systemctl stop "$unit.automount" "$unit.mount" 2>/dev/null || true
+    write_units "$mount" "//$server/Backup-$nasuser" "$unit" "file_mode=0600,dir_mode=0700" "GeckoHarbor backup share of $user"
+    systemctl daemon-reload
+    systemctl enable --now "$unit.automount" >/dev/null 2>&1
+    if timeout 40 ls "$mount" >/dev/null 2>&1 && mountpoint -q "$mount"; then
+        setup_versions "$server" "$nasuser" || systemctl disable --now "$vunit.automount" >/dev/null 2>&1 || true   # an older NAS has none
+        echo "ok"
+        exit 0
+    fi
+    why=$(journalctl -k -n 20 --no-pager -o cat 2>/dev/null | grep -i 'cifs\|smb' | tail -1)
+    echo "The share //$server/Backup-$nasuser couldn't be opened.${why:+ ($why)}" >&2
+    exit 1
+    ;;
+versions)
+    server=${2:-} nasuser=${3:-}
+    [[ "$server" =~ ^[A-Za-z0-9.:-]{1,253}$ ]] || { echo "Bad NAS name" >&2; exit 65; }
+    [[ "$nasuser" =~ ^[a-z][a-z0-9_-]{0,23}$ ]] || { echo "Bad NAS user" >&2; exit 65; }
+    [ -f "$cred" ] || { echo "Connect to the NAS first." >&2; exit 66; }
+    if setup_versions "$server" "$nasuser"; then
+        echo "ok"
+        exit 0
+    fi
+    systemctl disable --now "$vunit.automount" >/dev/null 2>&1 || true
+    echo "The NAS has no share of earlier versions (//$server/Backup-$nasuser-versions). Update the NAS to GeckoHarbor 0.5.14 or newer; the versions appear after the next backup." >&2
+    exit 1
+    ;;
+remove)
+    systemctl disable --now "$unit.automount" "$unit.mount" "$vunit.automount" "$vunit.mount" >/dev/null 2>&1 || true
+    rm -f "/etc/systemd/system/$unit.automount" "/etc/systemd/system/$unit.mount" \
+          "/etc/systemd/system/$vunit.automount" "/etc/systemd/system/$vunit.mount" "$cred"
+    systemctl daemon-reload
+    rmdir "$mount" "$vmount" 2>/dev/null || true
+    echo "ok"
+    ;;
+*)
+    sed -n '3,16p' "$0" | sed 's/^# \{0,1\}//' >&2
+    exit 64
+    ;;
+esac

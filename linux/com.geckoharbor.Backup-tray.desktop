@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=GeckoHarbor Backup (tray icon)
+Name[es]=GeckoHarbor Backup (icono de la bandeja)
+Name[de]=GeckoHarbor Backup (Tray-Symbol)
+Name[hi]=GeckoHarbor Backup (ट्रे आइकन)
+Comment=Shows the state of your backups in the system tray
+Comment[es]=Muestra el estado de tus copias en la bandeja del sistema
+Comment[de]=Zeigt den Stand Ihrer Sicherungen im Systemabschnitt
+Comment[hi]=सिस्टम ट्रे में आपके बैकअप की स्थिति दिखाता है
+Exec=geckoharbor-backup-gui --tray
+Icon=geckoharbor-backup
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-Delay=10
+X-KDE-autostart-after=panel

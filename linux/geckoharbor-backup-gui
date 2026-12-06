@@ -1,0 +1,2034 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""
+GeckoHarbor Backup: the window and the tray icon.
+
+  geckoharbor-backup-gui          open the window (or show it, if the tray icon is already running)
+  geckoharbor-backup-gui --tray   only the tray icon (started at login)
+
+The window chooses what to back up (folders and single files), what to skip,
+when to back up and the NAS connection. The tray icon shows the state of the
+backup; hovering over it shows what's happening right now, the last result
+and the next run.
+
+The backup itself is /usr/bin/geckoharbor-backup, started by the systemd user
+timer or by "Back up now"; it writes ~/.local/state/geckoharbor-backup/status.json
+while it runs, which this program reads. Root steps (the NAS share and the
+saved NAS password) go through pkexec and /usr/libexec/geckoharbor-backup/mount-helper.
+
+Works with PyQt6 (Tumbleweed, Leap 16, Linux Mint 22 / Ubuntu 24.04) and PyQt5
+(Leap 15.6, Python 3.6). Packaged as an RPM for openSUSE and a .deb for Mint / Ubuntu.
+"""
+
+import html
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+try:
+    from PyQt6 import QtCore, QtGui, QtWidgets, QtNetwork
+    QT6 = True
+except ImportError:                       # Leap 15.6
+    from PyQt5 import QtCore, QtGui, QtWidgets, QtNetwork
+    QT6 = False
+
+APP = "GeckoHarbor Backup"
+VERSION = "1.9"
+# Inside the Flatpak (com.geckoharbor.Backup) there's no root, mount or systemd: the NAS is reached over SMB by
+# ghsmb.py (bundled), the password goes to the desktop's password store, and this program (the tray icon,
+# started at login through the background portal) runs the schedule itself.
+FLATPAK = bool(os.environ.get("FLATPAK_ID"))
+if FLATPAK:
+    sys.path.insert(0, "/app/lib/geckoharbor-backup")
+    import ghsmb
+HOME = os.path.expanduser("~")
+CONF_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "geckoharbor-backup")
+CONF = os.path.join(CONF_DIR, "config")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"), "geckoharbor-backup")
+STATUS = os.path.join(STATE, "status.json")
+LOG = os.path.join(STATE, "last.log")
+HISTORY = os.path.join(STATE, "history.jsonl")    # every backup and missed time, written by the engines (Logs tab)
+TIMER_DROPIN = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"),
+                            "systemd", "user", "geckoharbor-backup.timer.d")
+AUTOSTART = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"),
+                         "autostart", "com.geckoharbor.Backup-tray.desktop")
+HELPER = "/usr/libexec/geckoharbor-backup/mount-helper"
+ENGINE = "geckoharbor-backup"
+ROOT_CMD = shlex.split(os.environ.get("GH_ROOT_CMD", "pkexec"))
+DEFAULT_SKIP = [".cache/", ".Trash-*/", "*.tmp", "*~", "node_modules/"]
+HOURS = [1, 2, 3, 4, 6, 8, 12]
+
+
+# ------------------------------------------------------------------ language
+# English is built in; a language pack is lang/<code>.json (English text -> translation, with {0}, {1}
+# for the values). The choice is ~/.config/geckoharbor-backup/language, read by the backup engine too.
+
+LANG_FILE = os.path.join(CONF_DIR, "language")
+LANG_DIRS = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "lang"), "/app/share/geckoharbor-backup/lang",
+             "/usr/share/geckoharbor-backup/lang"]
+_tr = {}
+LANG = "en"
+
+
+def lang_packs():
+    """[(code, name in its own language)], English first."""
+    packs = {"en": "English"}
+    for d in reversed(LANG_DIRS):
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for n in names:
+            if re.match(r"^[a-z]{2,3}\.json$", n):
+                try:
+                    with open(os.path.join(d, n), encoding="utf-8") as f:
+                        packs[n[:-5]] = json.load(f).get("_language") or n[:-5]
+                except (OSError, ValueError):
+                    pass
+    return [("en", packs.pop("en"))] + sorted(packs.items())
+
+
+def _lang_file():
+    try:
+        with open(LANG_FILE) as f:
+            return f.read().split()
+    except OSError:
+        return []
+
+
+def chosen_lang():
+    """The saved choice, or None before the first choice."""
+    words = _lang_file()
+    return words[0] if words and re.match(r"^[a-z]{2,3}$", words[0]) else None
+
+
+def lang_is_auto():
+    """True when the language was only accepted as preselected (the computer's own), not picked: the NAS's
+    language for new PCs may then replace it after connecting."""
+    return "auto" in _lang_file()[1:]
+
+
+def system_lang():
+    """The computer's own language, when there's a pack for it (LANGUAGE, LC_ALL, LC_MESSAGES, LANG), else English."""
+    have = {c for c, _n in lang_packs()}
+    for var in ("LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"):
+        for v in (os.environ.get(var) or "").split(":"):
+            code = re.split(r"[_.@]", v)[0].lower()
+            if code in ("c", "posix", ""):
+                continue
+            return code if code in have else "en"
+    return "en"
+
+
+def load_lang(code):
+    global _tr, LANG
+    _tr, LANG = {}, "en"
+    if not code or code == "en":
+        return
+    for d in LANG_DIRS:
+        try:
+            with open(os.path.join(d, code + ".json"), encoding="utf-8") as f:
+                _tr = {k: v for k, v in json.load(f).items() if not k.startswith("_") and v}
+            LANG = code
+            return
+        except (OSError, ValueError):
+            pass
+
+
+def save_lang(code, auto=False):
+    os.makedirs(CONF_DIR, exist_ok=True)
+    with open(LANG_FILE, "w") as f:
+        f.write(code + (" auto" if auto else "") + "\n")
+    load_lang(code)
+
+
+def T(s, *args):
+    """The text in the chosen language; {0}, {1}... are replaced by args. Packs write "..." for "…"."""
+    t = _tr.get(s)
+    if t is None and "…" in s:
+        t = _tr.get(s.replace("…", "..."))
+        if t is not None:
+            t = t.replace("...", "…")
+    if t is None:
+        t = s
+    for i, a in enumerate(args):
+        t = t.replace("{%d}" % i, str(a))
+    return t
+
+
+def N(n, one, many):
+    """Singular or plural text, with the number as {0}."""
+    return T(one if n == 1 else many, num(n))
+
+
+def num(n):
+    return QtCore.QLocale(locale_name()).toString(int(n or 0)) if LANG != "en" else "{:,}".format(int(n or 0))
+
+
+def locale_name():
+    return {"en": "en_GB", "es": "es_ES", "de": "de_DE", "hi": "hi_IN"}.get(LANG, LANG)
+
+
+def E(cls, dotted):
+    """An enum value in PyQt6 (scoped) or PyQt5 (flat) style: E(QtCore.Qt, "AlignmentFlag.AlignLeft")."""
+    scope, name = dotted.split(".")
+    s = getattr(cls, scope, None)
+    return getattr(s, name) if s is not None and hasattr(s, name) else getattr(cls, name)
+
+
+def run(argv, input_text=None, timeout=30):
+    try:
+        p = subprocess.run(argv, input=input_text, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 127, "", str(e)
+
+
+# ------------------------------------------------------------------ settings (a bash file the engine sources)
+
+def xdg_dir(key):
+    code, out, _ = run(["xdg-user-dir", key])
+    d = out.strip()
+    if code != 0 or not d:
+        loc = {"DOCUMENTS": "DocumentsLocation", "PICTURES": "PicturesLocation", "MUSIC": "MusicLocation",
+               "VIDEOS": "MoviesLocation", "DESKTOP": "DesktopLocation"}.get(key)
+        d = QtCore.QStandardPaths.writableLocation(E(QtCore.QStandardPaths, "StandardLocation." + loc)) if loc else ""
+    return d if d and d != HOME and os.path.isdir(d) else None
+
+
+_conf_cache = {"key": None, "value": None}
+
+
+# how the files are copied (MODE in the settings; the same three on every client): the order the window shows
+MODES = ("keep", "add", "sync")
+
+
+def mode_name(m):
+    return {"keep": T("Never overwrite files"), "add": T("Back up only")}.get(m, T("Keep in sync"))
+
+
+def load_config():
+    """Read the bash settings file with bash itself, so quoting is exactly what the engine sees (cached by mtime)."""
+    try:
+        st = os.stat(CONF)
+    except OSError:
+        return None
+    key = (st.st_mtime_ns, st.st_size)
+    if _conf_cache["key"] == key:
+        return json.loads(_conf_cache["value"])
+    c = _read_config()
+    if c is not None:
+        _conf_cache.update(key=key, value=json.dumps(c))
+    return c
+
+
+def _read_config():
+    script = ('. "$1" || exit 1; for v in SERVER NAS_USER MOUNT DEVICE TIME SCHEDULE EVERY_HOURS MODE CATCHUP; do '
+              'printf "%s=%s\\0" "$v" "${!v-}"; done; '
+              'for a in FOLDERS FILES EXCLUDES; do printf "@%s\\0" "$a"; eval "for x in \\"\\${$a[@]}\\"; do printf \\"%s\\\\0\\" \\"\\$x\\"; done"; done')
+    code, out, err = run(["bash", "-c", script, "bash", CONF])
+    if code != 0:
+        return None
+    c = {"FOLDERS": [], "FILES": [], "EXCLUDES": []}
+    cur = None
+    for part in out.split("\0")[:-1]:
+        if part.startswith("@") and part[1:] in c:
+            cur = part[1:]
+        elif cur:
+            c[cur].append(part)
+        elif "=" in part:
+            k, _, v = part.partition("=")
+            c[k] = v
+    c.setdefault("SCHEDULE", "daily")
+    c["SCHEDULE"] = c.get("SCHEDULE") or "daily"
+    c["TIME"] = c.get("TIME") or "12:30"
+    c["EVERY_HOURS"] = c.get("EVERY_HOURS") or "4"
+    c["MODE"] = c.get("MODE") if c.get("MODE") in MODES else "sync"
+    c["CATCHUP"] = "1" if c.get("CATCHUP") == "1" else "0"          # missed backups: off unless chosen
+    return c
+
+
+def save_config(c):
+    os.makedirs(CONF_DIR, exist_ok=True)
+    q = shlex.quote
+    lines = ["# GeckoHarbor Backup settings (made by the GeckoHarbor Backup window)"]
+    for k in ("SERVER", "NAS_USER", "MOUNT", "DEVICE", "TIME", "SCHEDULE", "EVERY_HOURS"):
+        lines.append("%s=%s" % (k, q(str(c.get(k, "")))))
+    lines.append("MODE=%s" % q(c.get("MODE") if c.get("MODE") in MODES else "sync"))
+    lines.append("CATCHUP=%s" % ("1" if c.get("CATCHUP") == "1" else "0"))
+    for a in ("FOLDERS", "FILES", "EXCLUDES"):
+        lines.append("%s=( %s )" % (a, " ".join(q(x) for x in c.get(a, []))))
+    tmp = CONF + ".new"
+    with open(tmp, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp, CONF)
+    apply_schedule(c)
+
+
+def apply_schedule(c):
+    if FLATPAK:                            # the tray icon (started at login) runs the schedule
+        portal_autostart(c.get("SCHEDULE") != "manual" or tray_autostart_on())
+        return
+    os.makedirs(TIMER_DROPIN, exist_ok=True)
+    mode = c.get("SCHEDULE", "daily")
+    if mode == "hourly":
+        cal = "*-*-* 00/%d:00:00" % int(c.get("EVERY_HOURS") or 4)
+    else:
+        cal = "*-*-* %s:00" % c.get("TIME", "12:30")
+    with open(os.path.join(TIMER_DROPIN, "time.conf"), "w") as f:
+        f.write("[Timer]\nOnCalendar=\nOnCalendar=%s\n" % cal)
+    run(["systemctl", "--user", "daemon-reload"])
+    if mode == "manual":
+        run(["systemctl", "--user", "disable", "--now", "geckoharbor-backup.timer"])
+    else:
+        run(["systemctl", "--user", "enable", "--now", "geckoharbor-backup.timer"])
+        run(["systemctl", "--user", "restart", "geckoharbor-backup.timer"])
+
+
+TRAY_PREF = os.path.join(CONF_DIR, "tray-icon")
+
+
+def portal_autostart(on):
+    """Flatpak: ask the background portal to start "geckoharbor-backup-gui --tray" at login (or not)."""
+    try:
+        from PyQt6 import QtDBus
+    except ImportError:
+        return False
+    bus = QtDBus.QDBusConnection.sessionBus()
+    iface = QtDBus.QDBusInterface("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                                  "org.freedesktop.portal.Background", bus)
+    opts = {"reason": QtCore.QVariant(T("Back up at the scheduled times")), "autostart": QtCore.QVariant(bool(on)),
+            "commandline": QtCore.QVariant(["geckoharbor-backup-gui", "--tray"]), "dbus-activatable": QtCore.QVariant(False)}
+    reply = iface.call("RequestBackground", "", opts)
+    return reply.type() != QtDBus.QDBusMessage.MessageType.ErrorMessage
+
+
+def tray_autostart(on):
+    """The tray icon starts at login from /etc/xdg/autostart; a Hidden=true copy in ~/.config/autostart turns it off."""
+    if FLATPAK:                            # the icon is shown or not; the program still starts for the schedule
+        os.makedirs(CONF_DIR, exist_ok=True)
+        with open(TRAY_PREF, "w") as f:
+            f.write("on\n" if on else "off\n")
+        c = load_config()
+        portal_autostart(on or bool(c and c.get("SCHEDULE") != "manual"))
+        return
+    if on:
+        try:
+            os.remove(AUTOSTART)
+        except OSError:
+            pass
+    else:
+        os.makedirs(os.path.dirname(AUTOSTART), exist_ok=True)
+        with open(AUTOSTART, "w") as f:
+            f.write("[Desktop Entry]\nType=Application\nName=GeckoHarbor Backup (tray)\nExec=geckoharbor-backup-gui --tray\nHidden=true\n")
+
+
+def tray_autostart_on():
+    if FLATPAK:
+        try:
+            return open(TRAY_PREF).read().strip() != "off"
+        except OSError:
+            return True
+    try:
+        with open(AUTOSTART) as f:
+            return "Hidden=true" not in f.read()
+    except OSError:
+        return True
+
+
+# ------------------------------------------------------------------ status
+
+def pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def read_status():
+    try:
+        with open(STATUS) as f:
+            s = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if s.get("state") in ("running", "connecting") and not pid_alive(s.get("pid")):
+        s["state"], s["result"], s["message"] = "idle", "interrupted", T("The last backup was interrupted")
+    return s
+
+
+_next_cache = {"t": 0, "key": None, "value": None}
+
+
+def next_run(c):
+    if not c or c.get("SCHEDULE") == "manual":
+        return None
+    key = (c.get("SCHEDULE"), c.get("TIME"), c.get("EVERY_HOURS"))
+    if _next_cache["key"] == key and time.time() - _next_cache["t"] < 30:
+        return _next_cache["value"]
+    _next_cache.update(t=time.time(), key=key, value=_next_run())
+    return _next_cache["value"]
+
+
+def _next_run():
+    """The next timer run as a time stamp (or systemd's own text when it can't give one)."""
+    if FLATPAK:
+        return ghsmb.next_run(load_config())
+    code, out, _ = run(["systemctl", "--user", "show", "geckoharbor-backup.timer", "-p", "NextElapseUSecRealtime",
+                        "--value", "--timestamp=unix"])
+    v = out.strip()
+    if code == 0 and re.match(r"^@\d+$", v):
+        return int(v[1:])
+    # systemd before 258 ignores --timestamp in "show": read its own text, "Tue 2026-11-10 12:30:02 CET" (local time)
+    code, out, _ = run(["systemctl", "--user", "show", "geckoharbor-backup.timer", "-p", "NextElapseUSecRealtime", "--value"])
+    v = out.strip()
+    m = re.search(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", v)
+    if code == 0 and m:
+        try:
+            return int(time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")))
+        except (ValueError, OverflowError):
+            pass
+    return v if code == 0 and v and v != "n/a" else None
+
+
+def when(t):
+    """today at 12:30, yesterday at 12:30, tomorrow at 12:30, Tue 10 Nov at 12:30: in the chosen language."""
+    if not t:
+        return T("never")
+    d = time.localtime(t)
+    hm = time.strftime("%H:%M", d)
+    day = time.strftime("%Y-%j", d)
+    if day == time.strftime("%Y-%j"):
+        return T("today at {0}", hm)
+    if day == time.strftime("%Y-%j", time.localtime(time.time() - 86400)):
+        return T("yesterday at {0}", hm)
+    if day == time.strftime("%Y-%j", time.localtime(time.time() + 86400)):
+        return T("tomorrow at {0}", hm)
+    date = QtCore.QLocale(locale_name()).toString(QtCore.QDateTime.fromSecsSinceEpoch(int(t)), "ddd d MMM")
+    return T("{0} at {1}", date, hm)
+
+
+def read_history(device):
+    """This computer's backups and missed times from the engine's history, newest first ([] when there are none).
+    OSError when the file can't be read."""
+    out = []
+    if not os.path.exists(HISTORY):
+        return out
+    with open(HISTORY, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue                    # a line cut short (for example by a power cut)
+            if isinstance(e, dict) and str(e.get("device") or "") == device:
+                out.append(e)
+    out.sort(key=lambda e: (e.get("finished") or e.get("started") or 0), reverse=True)
+    return out
+
+
+def trigger_name(t):
+    return {"scheduled": T("Scheduled"), "manual": T("Back up now"), "catch-up": T("Missed backup, run later"),
+            "missed": T("Missed backup")}.get(t, t or "")
+
+
+def result_name(r):
+    return {"ok": T("OK"), "partial": T("Partly"), "failed": T("Failed"), "unreachable": T("NAS not reachable"),
+            "skipped": T("Not run")}.get(r, r or "")
+
+
+def stamp(t):
+    """A full date and time in the chosen language: Sun 6 Dec 2026 12:30."""
+    return QtCore.QLocale(locale_name()).toString(QtCore.QDateTime.fromSecsSinceEpoch(int(t)), "ddd d MMM yyyy HH:mm")
+
+
+def size_text(b):
+    try:
+        return QtCore.QLocale(locale_name()).formattedDataSize(int(b or 0))
+    except (AttributeError, TypeError):
+        return "%.1f MB" % ((b or 0) / 1e6)
+
+
+def what_text(c):
+    nf, nfi = len(c.get("FOLDERS", [])), len(c.get("FILES", []))
+    parts = []
+    if nf:
+        parts.append(N(nf, "1 folder", "{0} folders"))
+    if nfi:
+        parts.append(N(nfi, "1 file", "{0} files"))
+    if len(parts) == 2:
+        return T("{0} and {1}", *parts)
+    return parts[0] if parts else T("nothing chosen yet")
+
+
+def item_name(item):
+    return T("Files") if item == "Files" else item
+
+
+def summarize(c, s):
+    """(level, headline, detail lines) for the window, the tray icon and its tooltip.
+    level: none, running, ok, warn, bad."""
+    if not c:
+        return "none", T("Not set up yet"), [T("Click to connect to your NAS")]
+    st = s.get("state")
+    if st == "connecting":
+        return "running", T("Connecting to {0}…", c.get("SERVER")), []
+    if st == "running":
+        lines = [T("{0} ({1} of {2})", s.get("message") or T("Backing up"), s.get("index"), s.get("total")),
+                 (T("1 file copied so far · started {0}", when(s.get("started"))) if s.get("files") == 1 else
+                  T("{0} files copied so far · started {1}", num(s.get("files")), when(s.get("started"))))]
+        return "running", T("Backing up {0}", item_name(s.get("item")) or "…"), lines
+    nxt = next_run(c)
+    if isinstance(nxt, int):
+        nxt = when(nxt)
+    sched = T("Next: {0}", nxt) if nxt else (T("Only when you click Back up now") if c.get("SCHEDULE") == "manual" else "")
+    res, fin = s.get("result"), s.get("finished")
+    if not res:
+        return "warn", T("No backup yet"), [what_text(c), sched]
+    if res == "ok":
+        lines = [T("{0} · 1 file copied", what_text(c)) if s.get("files") == 1 else
+                 T("{0} · {1} files copied", what_text(c), num(s.get("files"))), sched]
+        return "ok", T("Backed up {0}", when(fin)), lines
+    if res == "partial":
+        return "warn", T("Last backup {0} was incomplete", when(fin)), [s.get("message") or "", sched]
+    if res == "unreachable":
+        return "warn", T("The NAS wasn't reachable {0}", when(fin)), [T("It is tried again at the next scheduled time."), sched]
+    if res == "interrupted":
+        return "warn", T("The last backup was interrupted"), [sched]
+    return "bad", T("The last backup failed {0}", when(fin)), [s.get("message") or "", sched]
+
+
+# ------------------------------------------------------------------ icons
+
+COLORS = {"ok": "#2e9d5b", "running": "#2f7fd8", "warn": "#d99a16", "bad": "#d33c3c", "none": "#8a9599"}
+
+
+def base_icon():
+    # the Flatpak's icon is named after the app id (com.geckoharbor.Backup), the packages' after the program
+    ic = QtGui.QIcon.fromTheme("com.geckoharbor.Backup" if FLATPAK else "geckoharbor-backup")
+    if ic.isNull():
+        for p in ("/app/share/icons/hicolor/scalable/apps/com.geckoharbor.Backup.svg",
+                  "/usr/share/icons/hicolor/scalable/apps/geckoharbor-backup.svg",
+                  os.path.join(os.path.dirname(os.path.abspath(__file__)), "geckoharbor-backup.svg")):
+            if os.path.exists(p):
+                return QtGui.QIcon(p)
+        return QtGui.QIcon.fromTheme("drive-harddisk")
+    return ic
+
+
+def badge_icon(level, phase=0):
+    """The app icon with a coloured status dot (pulsing while a backup runs)."""
+    size = 64
+    pm = QtGui.QPixmap(size, size)
+    pm.fill(QtGui.QColor(0, 0, 0, 0))
+    p = QtGui.QPainter(pm)
+    p.setRenderHint(E(QtGui.QPainter, "RenderHint.Antialiasing"))
+    base_icon().paint(p, QtCore.QRect(0, 0, size, size))
+    col = QtGui.QColor(COLORS.get(level, COLORS["none"]))
+    r = 13 if level != "running" else (11 + (phase % 2) * 3)
+    p.setPen(QtGui.QPen(QtGui.QColor("white"), 3))
+    p.setBrush(col)
+    p.drawEllipse(QtCore.QPoint(size - 15, size - 15), r, r)
+    p.end()
+    return QtGui.QIcon(pm)
+
+
+# ------------------------------------------------------------------ the window
+
+# ---------------------------------------------------------------- restore
+
+VERSION_RE = re.compile(r"^(\d{4})-(\d\d)-(\d\d)_(\d\d)(\d\d)(\d\d)$")
+
+
+def versions_dir(c):
+    return (c.get("MOUNT") or "").rstrip("/") + "-versions"
+
+
+def list_versions(c):
+    """[(label, folder of this computer in that version)], newest first; the latest backup first of all."""
+    out = []
+    cur = os.path.join(c.get("MOUNT", ""), c.get("DEVICE", ""))
+    if os.path.isdir(cur):
+        out.append((T("Latest backup"), cur))
+    vd = versions_dir(c)
+    try:
+        names = sorted((n for n in os.listdir(vd) if VERSION_RE.match(n)), reverse=True)
+    except OSError:
+        names = []
+    for n in names:
+        y, mo, d, h, mi, se = (int(x) for x in VERSION_RE.match(n).groups())
+        dt = QtCore.QDateTime(QtCore.QDate(y, mo, d), QtCore.QTime(h, mi, se))
+        label = QtCore.QLocale(locale_name()).toString(dt, "ddd d MMM yyyy, HH:mm")
+        folder = os.path.join(vd, n, c.get("DEVICE", ""))
+        if os.path.isdir(folder):
+            out.append((label, folder))
+    return out
+
+
+def original_path(c, root, path):
+    """Where a file in a backup (under root, this computer's folder) came from, or None."""
+    rel = os.path.relpath(path, root)
+    if rel in (".", "") or rel.startswith(".."):
+        return None
+    top, _, rest = rel.partition(os.sep)
+    if top == "Files":
+        return "/" + rest if rest else None
+    for f in c.get("FOLDERS", []):
+        if os.path.basename(f.rstrip("/")) == top:
+            return os.path.join(f, rest) if rest else f
+    return None
+
+
+def copy_item(src, dst, policy, counts):
+    """Copy a file or folder; never deletes. policy: 'replace' or 'keep' (a second copy beside an existing file)."""
+    if os.path.isdir(src) and not os.path.islink(src):
+        os.makedirs(dst, exist_ok=True)
+        for n in sorted(os.listdir(src)):
+            copy_item(os.path.join(src, n), os.path.join(dst, n), policy, counts)
+        return
+    if os.path.exists(dst) and policy == "keep":
+        base, ext = os.path.splitext(dst)
+        i = 1
+        while os.path.exists(dst):
+            dst = "%s (%s)%s" % (base, T("restored") if i == 1 else "%s %d" % (T("restored"), i), ext)
+            i += 1
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    # the contents and the date; the permissions are the usual ones for this user (the versions share
+    # is read-only, and its permissions would make the restored file read-only too)
+    shutil.copyfile(src, dst)
+    st = os.stat(src)
+    os.utime(dst, (st.st_atime, st.st_mtime))
+    umask = os.umask(0)
+    os.umask(umask)
+    os.chmod(dst, 0o666 & ~umask)
+    counts["files"] += 1
+
+
+def smb_url(c):
+    return "smb://%s/Backup-%s/%s" % (c.get("SERVER"), c.get("NAS_USER"), c.get("DEVICE"))
+
+
+def schedule_active():
+    c = load_config()
+    return bool(c and c.get("SCHEDULE") != "manual")
+
+
+def start_engine(trigger="manual"):
+    """Flatpak: run ghsmb.py in the background (it writes status.json; the tray icon shows it)."""
+    subprocess.Popen([sys.executable, "/app/lib/geckoharbor-backup/ghsmb.py", "run", "--trigger=" + trigger],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def original_rel(c, rel):
+    """Where a file in a backup came from ('Documents/a.txt' or 'Files/home/me/x'), or None."""
+    top, _, rest = rel.partition("/")
+    if top == "Files":
+        return "/" + rest if rest else None
+    for f in c.get("FOLDERS", []):
+        if os.path.basename(f.rstrip("/")) == top:
+            return os.path.join(f, rest) if rest else f
+    return None
+
+
+class SmbRestoreDialog(QtWidgets.QDialog):
+    """Flatpak: the Restore window, reading the backups and their versions over SMB."""
+    ROLE = None
+
+    def __init__(self, parent, c):
+        super().__init__(parent)
+        self.c = c
+        self.ROLE = E(QtCore.Qt, "ItemDataRole.UserRole")
+        self.setWindowTitle("%s: %s" % (APP, T("Restore files")))
+        self.resize(820, 520)
+        lay = QtWidgets.QVBoxLayout(self)
+        intro = QtWidgets.QLabel(T("Choose a version, then the folders or files to bring back. Nothing on this computer is deleted."))
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+        split = QtWidgets.QSplitter()
+        self.l_versions = QtWidgets.QListWidget()
+        self.l_versions.setMinimumWidth(220)
+        self.tree = QtWidgets.QTreeWidget()
+        self.tree.setHeaderLabels([T("Name"), T("Size"), T("Modified")])
+        self.tree.setSelectionMode(E(QtWidgets.QAbstractItemView, "SelectionMode.ExtendedSelection"))
+        self.tree.setColumnWidth(0, 320)
+        self.tree.itemExpanded.connect(self.expand)
+        split.addWidget(self.l_versions)
+        split.addWidget(self.tree)
+        split.setStretchFactor(1, 1)
+        lay.addWidget(split, 1)
+        row = QtWidgets.QHBoxLayout()
+        self.info = QtWidgets.QLabel()
+        self.info.setWordWrap(True)
+        row.addWidget(self.info, 1)
+        self.b_orig = QtWidgets.QPushButton(T("Restore to the original place…"))
+        self.b_other = QtWidgets.QPushButton(T("Restore to a folder…"))
+        b_close = QtWidgets.QPushButton(T("Close"))
+        for b in (self.b_orig, self.b_other, b_close):
+            row.addWidget(b)
+        lay.addLayout(row)
+        self.b_orig.clicked.connect(lambda: self.restore(original=True))
+        self.b_other.clicked.connect(lambda: self.restore(original=False))
+        b_close.clicked.connect(self.reject)
+        self.versions = []
+        try:
+            self.smb, self.host = ghsmb.open_share(c)
+            self.versions = self.list_versions()
+        except Exception as e:
+            self.info.setText("%s %s" % (T("The NAS share couldn't be connected."), e))
+        for label, _root in self.versions:
+            self.l_versions.addItem(label)
+        self.l_versions.currentRowChanged.connect(self.show_version)
+        self.tree.itemSelectionChanged.connect(self.selection_changed)
+        if self.versions:
+            self.l_versions.setCurrentRow(0)
+        elif not self.info.text():
+            self.info.setText(T("No backups of this computer on the NAS yet."))
+        self.selection_changed()
+
+    def list_versions(self):
+        c = self.c
+        share = "Backup-" + c["NAS_USER"]
+        out = []
+        cur = ghsmb.unc(self.host, share, c["DEVICE"])
+        if self.smb.path.isdir(cur):
+            out.append((T("Latest backup"), cur))
+        try:
+            names = sorted((n for n in self.smb.listdir(ghsmb.unc(self.host, share + "-versions")) if VERSION_RE.match(n)), reverse=True)
+        except Exception:
+            names = []
+        for n in names:
+            y, mo, d, h, mi, se = (int(x) for x in VERSION_RE.match(n).groups())
+            dt = QtCore.QDateTime(QtCore.QDate(y, mo, d), QtCore.QTime(h, mi, se))
+            label = QtCore.QLocale(locale_name()).toString(dt, "ddd d MMM yyyy, HH:mm")
+            out.append((label, ghsmb.unc(self.host, share + "-versions", n, c["DEVICE"])))
+        return out
+
+    def add_children(self, parent_item, remote, rel):
+        try:
+            entries = sorted(self.smb.scandir(remote), key=lambda e: (not e.is_dir(), e.name.lower()))
+        except Exception as e:
+            self.info.setText(str(e))
+            return
+        for e in entries:
+            if e.name.startswith(".geckoharbor-backup.json"):
+                continue
+            st = e.stat()
+            is_dir = e.is_dir()
+            it = QtWidgets.QTreeWidgetItem([e.name, "" if is_dir else num(st.st_size),
+                                            QtCore.QLocale(locale_name()).toString(QtCore.QDateTime.fromSecsSinceEpoch(int(st.st_mtime)),
+                                                                                   "d MMM yyyy, HH:mm")])
+            it.setIcon(0, QtGui.QIcon.fromTheme("folder" if is_dir else "text-x-generic"))
+            it.setData(0, self.ROLE, [(rel + "/" if rel else "") + e.name, is_dir, False])
+            if is_dir:
+                it.setChildIndicatorPolicy(E(QtWidgets.QTreeWidgetItem, "ChildIndicatorPolicy.ShowIndicator"))
+            if parent_item is None:
+                self.tree.addTopLevelItem(it)
+            else:
+                parent_item.addChild(it)
+
+    def expand(self, it):
+        rel, is_dir, loaded = it.data(0, self.ROLE)
+        if is_dir and not loaded:
+            it.setData(0, self.ROLE, [rel, True, True])
+            self.add_children(it, self.current_root() + "\\" + rel.replace("/", "\\"), rel)
+
+    def show_version(self, i):
+        self.tree.clear()
+        if 0 <= i < len(self.versions):
+            self.add_children(None, self.versions[i][1], "")
+        self.selection_changed()
+
+    def current_root(self):
+        i = self.l_versions.currentRow()
+        return self.versions[i][1] if 0 <= i < len(self.versions) else ""
+
+    def chosen(self):
+        rels = sorted({it.data(0, self.ROLE)[0] for it in self.tree.selectedItems()})
+        return [r for r in rels if not any(r != q and r.startswith(q + "/") for q in rels)]
+
+    def selection_changed(self, *a):
+        ch = self.chosen() if self.versions else []
+        self.b_other.setEnabled(bool(ch))
+        self.b_orig.setEnabled(bool(ch) and all(original_rel(self.c, r) for r in ch))
+        if ch:
+            self.info.setText(N(len(ch), "1 item chosen", "{0} items chosen"))
+        elif self.versions:
+            self.info.setText(T("Select folders or files (Ctrl or Shift for more than one)."))
+
+    def download(self, remote, dst, policy, counts):
+        """Copy a remote file or folder here; never deletes. policy: 'replace' or 'keep'."""
+        if self.smb.path.isdir(remote):
+            os.makedirs(dst, exist_ok=True)
+            for e in self.smb.scandir(remote):
+                self.download(remote + "\\" + e.name, os.path.join(dst, e.name), policy, counts)
+            return
+        if os.path.exists(dst) and policy == "keep":
+            base, ext = os.path.splitext(dst)
+            i = 1
+            while os.path.exists(dst):
+                dst = "%s (%s)%s" % (base, T("restored") if i == 1 else "%s %d" % (T("restored"), i), ext)
+                i += 1
+        os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+        with self.smb.open_file(remote, mode="rb") as src, open(dst + ".ghpart~", "wb") as out:
+            shutil.copyfileobj(src, out, 1 << 20)
+        os.replace(dst + ".ghpart~", dst)
+        st = self.smb.stat(remote)
+        os.utime(dst, (st.st_atime, st.st_mtime))
+        umask = os.umask(0)
+        os.umask(umask)
+        os.chmod(dst, 0o666 & ~umask)
+        counts["files"] += 1
+        QtWidgets.QApplication.processEvents()
+
+    def restore(self, original):
+        root, ch = self.current_root(), self.chosen()
+        if not ch:
+            return
+        if original:
+            pairs = [(r, original_rel(self.c, r)) for r in ch]
+        else:
+            dest = QtWidgets.QFileDialog.getExistingDirectory(self, T("Restore to a folder…"), os.path.expanduser("~"))
+            if not dest:
+                return
+            pairs = [(r, os.path.join(dest, r.rsplit("/", 1)[-1])) for r in ch]
+        policy = "keep"
+        if any(os.path.exists(d) for _s, d in pairs):
+            box = QtWidgets.QMessageBox(self)
+            box.setWindowTitle(APP)
+            box.setIcon(E(QtWidgets.QMessageBox, "Icon.Question"))
+            box.setText("<b>%s</b>" % T("Some of these are already on this computer"))
+            box.setInformativeText(T("Replace them with the restored copies, or keep both (the restored copies get “(restored)” in their names)?"))
+            b_keep = box.addButton(T("Keep both"), E(QtWidgets.QMessageBox, "ButtonRole.AcceptRole"))
+            b_repl = box.addButton(T("Replace"), E(QtWidgets.QMessageBox, "ButtonRole.DestructiveRole"))
+            b_no = box.addButton(T("Cancel"), E(QtWidgets.QMessageBox, "ButtonRole.RejectRole"))
+            box.setDefaultButton(b_keep)
+            box.exec()
+            if box.clickedButton() is b_no:
+                return
+            policy = "replace" if box.clickedButton() is b_repl else "keep"
+        counts, errors = {"files": 0}, []
+        QtWidgets.QApplication.setOverrideCursor(E(QtCore.Qt, "CursorShape.WaitCursor"))
+        try:
+            for rel, dst in pairs:
+                try:
+                    self.download(root + "\\" + rel.replace("/", "\\"), dst, policy, counts)
+                except Exception as e:
+                    errors.append("%s: %s" % (rel.rsplit("/", 1)[-1], getattr(e, "strerror", None) or e))
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        text = N(counts["files"], "1 file restored.", "{0} files restored.")
+        if errors:
+            QtWidgets.QMessageBox.warning(self, APP, "%s\n\n%s\n%s" % (text, T("These couldn't be restored:"), "\n".join(errors[:10])))
+        else:
+            where = os.path.dirname(pairs[0][1])
+            box = QtWidgets.QMessageBox(self)
+            box.setWindowTitle(APP)
+            box.setText(text)
+            b_open = box.addButton(T("Open the folder"), E(QtWidgets.QMessageBox, "ButtonRole.ActionRole"))
+            box.addButton(T("Close"), E(QtWidgets.QMessageBox, "ButtonRole.RejectRole"))
+            box.exec()
+            if box.clickedButton() is b_open:
+                QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(where))
+
+
+class RestoreDialog(QtWidgets.QDialog):
+    def __init__(self, parent, c):
+        super().__init__(parent)
+        self.c = c
+        self.setWindowTitle("%s: %s" % (APP, T("Restore files")))
+        self.resize(820, 520)
+        lay = QtWidgets.QVBoxLayout(self)
+        intro = QtWidgets.QLabel(T("Choose a version, then the folders or files to bring back. Nothing on this computer is deleted."))
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+        split = QtWidgets.QSplitter()
+        self.l_versions = QtWidgets.QListWidget()
+        self.l_versions.setMinimumWidth(220)
+        model_cls = getattr(QtWidgets, "QFileSystemModel", None) or getattr(QtGui, "QFileSystemModel")
+        self.model = model_cls(self)
+        self.model.setReadOnly(True)
+        self.model.setFilter(E(QtCore.QDir, "Filter.AllEntries") | E(QtCore.QDir, "Filter.NoDotAndDotDot") | E(QtCore.QDir, "Filter.Hidden"))
+        self.tree = QtWidgets.QTreeView()
+        self.tree.setModel(self.model)
+        self.tree.setSelectionMode(E(QtWidgets.QAbstractItemView, "SelectionMode.ExtendedSelection"))
+        self.tree.setColumnWidth(0, 320)
+        self.tree.setSortingEnabled(True)
+        split.addWidget(self.l_versions)
+        split.addWidget(self.tree)
+        split.setStretchFactor(1, 1)
+        lay.addWidget(split, 1)
+        row = QtWidgets.QHBoxLayout()
+        self.info = QtWidgets.QLabel()
+        self.info.setWordWrap(True)
+        row.addWidget(self.info, 1)
+        self.b_orig = QtWidgets.QPushButton(T("Restore to the original place…"))
+        self.b_other = QtWidgets.QPushButton(T("Restore to a folder…"))
+        b_close = QtWidgets.QPushButton(T("Close"))
+        for b in (self.b_orig, self.b_other, b_close):
+            row.addWidget(b)
+        lay.addLayout(row)
+        self.b_orig.clicked.connect(lambda: self.restore(original=True))
+        self.b_other.clicked.connect(lambda: self.restore(original=False))
+        b_close.clicked.connect(self.reject)
+        self.versions = list_versions(c)
+        for label, _folder in self.versions:
+            self.l_versions.addItem(label)
+        self.l_versions.currentRowChanged.connect(self.show_version)
+        self.tree.selectionModel().selectionChanged.connect(self.selection_changed)
+        if self.versions:
+            self.l_versions.setCurrentRow(0)
+        else:
+            self.info.setText(T("No backups of this computer on the NAS yet."))
+        self.selection_changed()
+
+    def show_version(self, i):
+        if 0 <= i < len(self.versions):
+            root = self.versions[i][1]
+            self.model.setRootPath(root)
+            self.tree.setRootIndex(self.model.index(root))
+            self.tree.clearSelection()
+            self.selection_changed()
+
+    def chosen(self):
+        paths = sorted({self.model.filePath(ix) for ix in self.tree.selectionModel().selectedRows(0)})
+        # a folder and something inside it: the folder is enough
+        return [p for p in paths if not any(p != q and p.startswith(q.rstrip("/") + "/") for q in paths)]
+
+    def selection_changed(self, *a):
+        ch = self.chosen() if self.versions else []
+        self.b_other.setEnabled(bool(ch))
+        root = self.current_root()
+        self.b_orig.setEnabled(bool(ch) and all(original_path(self.c, root, p) for p in ch))
+        if ch:
+            self.info.setText(N(len(ch), "1 item chosen", "{0} items chosen"))
+        elif self.versions:
+            self.info.setText(T("Select folders or files (Ctrl or Shift for more than one)."))
+
+    def current_root(self):
+        i = self.l_versions.currentRow()
+        return self.versions[i][1] if 0 <= i < len(self.versions) else ""
+
+    def restore(self, original):
+        root, ch = self.current_root(), self.chosen()
+        if not ch:
+            return
+        if original:
+            pairs = [(p, original_path(self.c, root, p)) for p in ch]
+        else:
+            dest = QtWidgets.QFileDialog.getExistingDirectory(self, T("Restore to a folder…"), os.path.expanduser("~"))
+            if not dest:
+                return
+            pairs = [(p, os.path.join(dest, os.path.basename(p))) for p in ch]
+        existing = [d for _s, d in pairs if os.path.exists(d)]
+        policy = "keep"
+        if existing:
+            box = QtWidgets.QMessageBox(self)
+            box.setWindowTitle(APP)
+            box.setIcon(E(QtWidgets.QMessageBox, "Icon.Question"))
+            box.setText("<b>%s</b>" % T("Some of these are already on this computer"))
+            box.setInformativeText(T("Replace them with the restored copies, or keep both (the restored copies get “(restored)” in their names)?"))
+            b_keep = box.addButton(T("Keep both"), E(QtWidgets.QMessageBox, "ButtonRole.AcceptRole"))
+            b_repl = box.addButton(T("Replace"), E(QtWidgets.QMessageBox, "ButtonRole.DestructiveRole"))
+            b_no = box.addButton(T("Cancel"), E(QtWidgets.QMessageBox, "ButtonRole.RejectRole"))
+            box.setDefaultButton(b_keep)
+            box.exec() if hasattr(box, "exec") else box.exec_()
+            if box.clickedButton() is b_no:
+                return
+            policy = "replace" if box.clickedButton() is b_repl else "keep"
+        counts = {"files": 0}
+        QtWidgets.QApplication.setOverrideCursor(E(QtCore.Qt, "CursorShape.WaitCursor"))
+        errors = []
+        try:
+            for src, dst in pairs:
+                try:
+                    copy_item(src, dst, policy, counts)
+                except OSError as e:
+                    errors.append("%s: %s" % (os.path.basename(src), e.strerror or e))
+                QtWidgets.QApplication.processEvents()
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        where = os.path.dirname(pairs[0][1]) if len(pairs) == 1 else (os.path.dirname(pairs[0][1]) if not original else "")
+        text = N(counts["files"], "1 file restored.", "{0} files restored.")
+        if errors:
+            QtWidgets.QMessageBox.warning(self, APP, "%s\n\n%s\n%s" % (text, T("These couldn't be restored:"), "\n".join(errors[:10])))
+        else:
+            box = QtWidgets.QMessageBox(self)
+            box.setWindowTitle(APP)
+            box.setText(text)
+            b_open = box.addButton(T("Open the folder"), E(QtWidgets.QMessageBox, "ButtonRole.ActionRole")) if where else None
+            box.addButton(T("Close"), E(QtWidgets.QMessageBox, "ButtonRole.RejectRole"))
+            box.exec() if hasattr(box, "exec") else box.exec_()
+            if b_open is not None and box.clickedButton() is b_open:
+                QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(where))
+
+
+class Window(QtWidgets.QMainWindow):
+    def __init__(self, app_ctl):
+        super().__init__()
+        self.ctl = app_ctl
+        self.cfg = load_config()
+        self.saved = json.dumps(self.cfg, sort_keys=True) if self.cfg else None
+        self.setWindowTitle(APP)
+        self.setWindowIcon(base_icon())
+        self.resize(760, 640)
+        central = QtWidgets.QWidget()
+        self.setCentralWidget(central)
+        lay = QtWidgets.QVBoxLayout(central)
+        lay.setContentsMargins(16, 16, 16, 12)
+        lay.setSpacing(12)
+
+        # status card
+        card = QtWidgets.QFrame()
+        card.setObjectName("card")
+        card.setStyleSheet("#card { border: 1px solid palette(mid); border-radius: 10px; background: palette(base); }")
+        cl = QtWidgets.QGridLayout(card)
+        cl.setContentsMargins(14, 12, 14, 12)
+        self.s_icon = QtWidgets.QLabel()
+        self.s_head = QtWidgets.QLabel()
+        f = self.s_head.font()
+        f.setPointSizeF(f.pointSizeF() * 1.25)
+        f.setBold(True)
+        self.s_head.setFont(f)
+        self.s_detail = QtWidgets.QLabel()
+        self.s_detail.setWordWrap(True)
+        self.s_bar = QtWidgets.QProgressBar()
+        self.s_bar.setTextVisible(True)
+        self.s_bar.hide()
+        self.b_now = QtWidgets.QPushButton(T("Back up now"))
+        self.b_now.clicked.connect(self.ctl.backup_now)
+        self.b_open = QtWidgets.QPushButton(T("Open my backups"))
+        self.b_open.clicked.connect(self.ctl.open_backups)
+        self.b_restore = QtWidgets.QPushButton(T("Restore files…"))
+        self.b_restore.clicked.connect(self.ctl.restore)
+        cl.addWidget(self.s_icon, 0, 0, 2, 1, E(QtCore.Qt, "AlignmentFlag.AlignTop"))
+        cl.addWidget(self.s_head, 0, 1)
+        cl.addWidget(self.s_detail, 1, 1)
+        cl.addWidget(self.s_bar, 2, 1)
+        bl = QtWidgets.QVBoxLayout()
+        bl.addWidget(self.b_now)
+        bl.addWidget(self.b_open)
+        bl.addWidget(self.b_restore)
+        bl.addStretch(1)
+        cl.addLayout(bl, 0, 2, 3, 1)
+        cl.setColumnStretch(1, 1)
+        lay.addWidget(card)
+
+        self.tabs = QtWidgets.QTabWidget()
+        lay.addWidget(self.tabs, 1)
+        self.tabs.addTab(self.what_tab(), T("What to back up"))
+        self.tabs.addTab(self.schedule_tab(), T("When"))
+        self.tabs.addTab(self.nas_tab(), T("NAS connection"))
+        self.tabs.addTab(self.logs_tab(), T("Logs"))
+
+        bottom = QtWidgets.QHBoxLayout()
+        # the language: changing it applies at once (the window is rebuilt in the new language)
+        self.c_lang = QtWidgets.QComboBox()
+        self.c_lang.setToolTip(T("Language"))
+        for code, name in lang_packs():
+            self.c_lang.addItem(QtGui.QIcon.fromTheme("preferences-desktop-locale"), name, code)
+        self.c_lang.setCurrentIndex(max(self.c_lang.findData(LANG), 0))
+        self.c_lang.activated.connect(self.change_lang)
+        self.dirty_lbl = QtWidgets.QLabel()
+        self.dirty_lbl.setStyleSheet("color: #b7791f; font-weight: 600;")
+        self.b_revert = QtWidgets.QPushButton(T("Undo changes"))
+        self.b_revert.clicked.connect(self.revert)
+        self.b_save = QtWidgets.QPushButton(T("Save changes…"))
+        self.b_save.setDefault(True)
+        self.b_save.clicked.connect(self.save)
+        bottom.addWidget(self.c_lang)
+        bottom.addSpacing(8)
+        bottom.addWidget(self.dirty_lbl, 1)
+        bottom.addWidget(self.b_revert)
+        bottom.addWidget(self.b_save)
+        lay.addLayout(bottom)
+
+        self.fill()
+        self.refresh_status()
+
+    # ---------- tabs
+
+    def what_tab(self):
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w)
+        intro = QtWidgets.QLabel(T("These folders and files are copied to your NAS, as chosen under How to copy (When tab). "
+                                   "The NAS keeps older versions after every backup."))
+        intro.setWordWrap(True)
+        v.addWidget(intro)
+        self.items = QtWidgets.QTreeWidget()
+        self.items.setHeaderLabels([T("Folder or file"), T("Where on the NAS")])
+        self.items.setRootIsDecorated(False)
+        self.items.setSelectionMode(E(QtWidgets.QAbstractItemView, "SelectionMode.ExtendedSelection"))
+        self.items.header().setStretchLastSection(True)
+        self.items.itemSelectionChanged.connect(self.update_buttons)
+        v.addWidget(self.items, 1)
+        row = QtWidgets.QHBoxLayout()
+        b_folder = QtWidgets.QPushButton(QtGui.QIcon.fromTheme("folder-new"), T("Add folder…"))
+        b_folder.clicked.connect(self.add_folder)
+        b_files = QtWidgets.QPushButton(QtGui.QIcon.fromTheme("document-new"), T("Add files…"))
+        b_files.clicked.connect(self.add_files)
+        b_std = QtWidgets.QPushButton(T("Add a usual folder"))
+        menu = QtWidgets.QMenu(b_std)
+        for key, label in (("DOCUMENTS", "Documents"), ("PICTURES", "Pictures"), ("MUSIC", "Music"),
+                           ("VIDEOS", "Videos"), ("DESKTOP", "Desktop"), ("DOWNLOAD", "Downloads")):
+            d = xdg_dir(key)
+            if d:
+                act = menu.addAction(QtGui.QIcon.fromTheme("folder"), "%s  (%s)" % (T(label), d))
+                act.triggered.connect(lambda _=False, d=d: self.add_paths([d], folders=True))
+        b_std.setMenu(menu)
+        self.b_remove = QtWidgets.QPushButton(QtGui.QIcon.fromTheme("list-remove"), T("Remove"))
+        self.b_remove.clicked.connect(self.remove_items)
+        row.addWidget(b_folder)
+        row.addWidget(b_files)
+        row.addWidget(b_std)
+        row.addStretch(1)
+        row.addWidget(self.b_remove)
+        v.addLayout(row)
+        form = QtWidgets.QFormLayout()
+        self.skip = QtWidgets.QLineEdit()
+        self.skip.setPlaceholderText(T("for example  {0}", "*.iso, VirtualBox VMs/, *.part"))
+        self.skip.textEdited.connect(self.changed)
+        form.addRow(T("Skip files matching:"), self.skip)
+        note = QtWidgets.QLabel(T("Separate patterns with commas; end a folder name with /. Always skipped: {0}", ", ".join(DEFAULT_SKIP)))
+        note.setWordWrap(True)
+        note.setStyleSheet("color: palette(mid);")
+        form.addRow("", note)
+        v.addLayout(form)
+        return w
+
+    def schedule_tab(self):
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w)
+        self.r_daily = QtWidgets.QRadioButton(T("Every day at"))
+        self.t_time = QtWidgets.QTimeEdit()
+        self.t_time.setDisplayFormat("HH:mm")
+        self.r_hours = QtWidgets.QRadioButton(T("Every"))
+        self.c_hours = QtWidgets.QComboBox()
+        for h in HOURS:
+            self.c_hours.addItem(N(h, "1 hour", "{0} hours"), h)
+        self.r_manual = QtWidgets.QRadioButton(T("Only when I click Back up now"))
+        for r in (self.r_daily, self.r_hours, self.r_manual):
+            r.toggled.connect(self.changed)
+        self.t_time.timeChanged.connect(self.changed)
+        self.c_hours.currentIndexChanged.connect(self.changed)
+        g = QtWidgets.QGridLayout()
+        g.addWidget(self.r_daily, 0, 0)
+        g.addWidget(self.t_time, 0, 1)
+        g.addWidget(self.r_hours, 1, 0)
+        g.addWidget(self.c_hours, 1, 1)
+        g.addWidget(self.r_manual, 2, 0, 1, 2)
+        g.setColumnStretch(2, 1)
+        v.addLayout(g)
+        self.c_catchup = QtWidgets.QCheckBox(T("Automatically run missed backups"))
+        self.c_catchup.toggled.connect(self.changed)
+        v.addWidget(self.c_catchup)
+        n = QtWidgets.QLabel(T("When this computer was off, asleep or offline at a scheduled time, one backup runs as soon as "
+                               "it is back and the NAS can be reached. Otherwise the missed backup is only noted under Logs."))
+        n.setWordWrap(True)
+        n.setContentsMargins(24, 0, 0, 0)
+        n.setStyleSheet("color: palette(mid);")
+        v.addWidget(n)
+        v.addSpacing(10)
+        self.c_tray = QtWidgets.QCheckBox(T("Show the GeckoHarbor Backup icon in the system tray when I log in"))
+        self.c_tray.toggled.connect(self.changed)
+        v.addWidget(self.c_tray)
+        if not QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
+            t = QtWidgets.QLabel(T("This desktop doesn't show tray icons right now (GNOME needs the AppIndicator extension)."))
+            t.setWordWrap(True)
+            v.addWidget(t)
+        v.addSpacing(10)
+        box = QtWidgets.QGroupBox(T("How to copy"))
+        bv = QtWidgets.QVBoxLayout(box)
+        self.r_mode = {}
+        for m, note in (("keep", T("Copies only files that aren't on the NAS yet. A file already there is never replaced or deleted, "
+                                   "even when it changed here.")),
+                        ("add", T("Copies new and changed files. Files you delete here stay on the NAS.")),
+                        ("sync", T("Keeps the NAS copy the same as here: files you delete here are deleted there too "
+                                   "(the NAS still keeps earlier versions)."))):
+            r = QtWidgets.QRadioButton(mode_name(m))
+            r.toggled.connect(self.changed)
+            self.r_mode[m] = r
+            d = QtWidgets.QLabel(note)
+            d.setWordWrap(True)
+            d.setContentsMargins(24, 0, 0, 4)
+            d.setStyleSheet("color: palette(mid);")
+            bv.addWidget(r)
+            bv.addWidget(d)
+        v.addWidget(box)
+        v.addStretch(1)
+        return w
+
+    def logs_tab(self):
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w)
+        self.log_head = QtWidgets.QLabel()
+        self.log_head.setWordWrap(True)
+        v.addWidget(self.log_head)
+        row = QtWidgets.QHBoxLayout()
+        self.b_showlog = QtWidgets.QPushButton(QtGui.QIcon.fromTheme("document-preview"), T("Show log"))
+        self.b_showlog.clicked.connect(self.show_log)
+        self.b_reflog = QtWidgets.QPushButton(QtGui.QIcon.fromTheme("view-refresh"), T("Refresh"))
+        self.b_reflog.clicked.connect(self.show_log)
+        self.b_reflog.setEnabled(False)
+        row.addWidget(self.b_showlog)
+        row.addWidget(self.b_reflog)
+        row.addStretch(1)
+        v.addLayout(row)
+        self.log_list = QtWidgets.QTreeWidget()
+        self.log_list.setHeaderLabels([T("When"), T("Backup"), T("Result"), T("Copied"), T("Details")])
+        self.log_list.setRootIsDecorated(False)
+        self.log_list.setAlternatingRowColors(True)
+        self.log_list.setVisible(False)
+        v.addWidget(self.log_list, 1)
+        self.log_msg = QtWidgets.QLabel()
+        self.log_msg.setWordWrap(True)
+        v.addWidget(self.log_msg)
+        v.addStretch(0)
+        return w
+
+    def log_device(self):
+        """The computer whose log is shown: this one (each client backs up only the computer it runs on)."""
+        return (self.cfg or {}).get("DEVICE") or device_name()
+
+    def show_log(self):
+        dev = self.log_device()
+        self.log_head.setText(T("Backups of this computer, {0}, newest first.", "<b>%s</b>" % html.escape(dev)))
+        self.b_reflog.setEnabled(True)
+        self.log_list.clear()
+        try:
+            entries = read_history(dev)
+        except OSError as e:
+            self.log_list.setVisible(False)
+            self.log_msg.setText("<span style='color:%s'>%s</span>" % (COLORS["bad"], html.escape(
+                T("The log couldn't be loaded: {0}", e.strerror or str(e)), quote=False)))
+            return
+        if not entries:
+            self.log_list.setVisible(False)
+            self.log_msg.setText(T("No backups of {0} are recorded yet. They appear here after the first backup.", dev))
+            return
+        color = {"ok": COLORS["ok"], "partial": COLORS["warn"], "failed": COLORS["bad"], "unreachable": COLORS["bad"],
+                 "skipped": COLORS["warn"]}
+        for e in entries:
+            t = e.get("finished") or e.get("started")
+            copied = "" if e.get("result") in ("skipped", "unreachable") else \
+                "%s, %s" % (N(int(e.get("files") or 0), "1 file", "{0} files"), size_text(e.get("bytes")))
+            it = QtWidgets.QTreeWidgetItem([stamp(t) if t else "", trigger_name(e.get("trigger")),
+                                            result_name(e.get("result")), copied, str(e.get("message") or "")])
+            it.setForeground(2, QtGui.QBrush(QtGui.QColor(color.get(e.get("result"), COLORS["none"]))))
+            it.setToolTip(4, str(e.get("message") or ""))
+            self.log_list.addTopLevelItem(it)
+        for i in range(4):
+            self.log_list.resizeColumnToContents(i)
+        self.log_list.setVisible(True)
+        self.log_msg.setText(N(len(entries), "1 entry", "{0} entries"))
+
+    def nas_tab(self):
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w)
+        self.welcome = QtWidgets.QLabel(T("<b>Welcome.</b> Connect to your GeckoHarbor NAS first. You need your NAS user and password, "
+                                          "and the NAS owner must have allowed backups for that user (Desktop Backup on the NAS)."))
+        self.welcome.setWordWrap(True)
+        v.addWidget(self.welcome)
+        form = QtWidgets.QFormLayout()
+        self.e_server = QtWidgets.QLineEdit()
+        self.e_server.setPlaceholderText("geckoharbor")
+        self.e_user = QtWidgets.QLineEdit()
+        self.e_user.setPlaceholderText(os.environ.get("USER", ""))
+        self.e_pw = QtWidgets.QLineEdit()
+        self.e_pw.setEchoMode(E(QtWidgets.QLineEdit, "EchoMode.Password"))
+        form.addRow(T("NAS name or address:"), self.e_server)
+        form.addRow(T("NAS user:"), self.e_user)
+        form.addRow(T("NAS password:"), self.e_pw)
+        self.e_device = QtWidgets.QLineEdit()
+        self.e_device.setMaxLength(63)
+        self.e_device.textEdited.connect(self.changed)
+        form.addRow(T("This computer on the NAS:"), self.e_device)
+        v.addLayout(form)
+        self.device_note = QtWidgets.QLabel()
+        self.device_note.setWordWrap(True)
+        v.addWidget(self.device_note)
+        self.share_lbl = QtWidgets.QLabel()
+        self.share_lbl.setWordWrap(True)
+        self.share_lbl.setTextInteractionFlags(E(QtCore.Qt, "TextInteractionFlag.TextSelectableByMouse"))
+        v.addWidget(self.share_lbl)
+        row = QtWidgets.QHBoxLayout()
+        self.b_connect = QtWidgets.QPushButton(QtGui.QIcon.fromTheme("network-connect"), T("Connect…"))
+        self.b_connect.clicked.connect(self.connect_nas)
+        self.b_forget = QtWidgets.QPushButton(QtGui.QIcon.fromTheme("edit-delete"), T("Remove from this computer…"))
+        self.b_forget.clicked.connect(self.forget)
+        row.addWidget(self.b_connect)
+        row.addStretch(1)
+        row.addWidget(self.b_forget)
+        v.addLayout(row)
+        v.addStretch(1)
+        return w
+
+    # ---------- filling and reading the form
+
+    def fill(self):
+        c = self.cfg
+        set_up = c is not None
+        self.welcome.setVisible(not set_up)
+        for i in (0, 1, 3):
+            self.tabs.setTabEnabled(i, set_up)
+        if not set_up:
+            self.tabs.setCurrentIndex(2)
+        self.items.clear()
+        if c:
+            for d in c["FOLDERS"]:
+                self.add_row(d, True)
+            for f in c["FILES"]:
+                self.add_row(f, False)
+            self.skip.setText(", ".join(c["EXCLUDES"]))
+            self.r_mode.get(c.get("MODE"), self.r_mode["sync"]).setChecked(True)
+            self.c_catchup.setChecked(c.get("CATCHUP") == "1")
+            mode = c.get("SCHEDULE", "daily")
+            {"daily": self.r_daily, "hourly": self.r_hours, "manual": self.r_manual}.get(mode, self.r_daily).setChecked(True)
+            hh, mm = (c.get("TIME") or "12:30").split(":")
+            self.t_time.setTime(QtCore.QTime(int(hh), int(mm)))
+            hrs = int(c.get("EVERY_HOURS") or 4)
+            self.c_hours.setCurrentIndex(HOURS.index(hrs) if hrs in HOURS else 3)
+            self.e_server.setText(c.get("SERVER", ""))
+            self.e_user.setText(c.get("NAS_USER", ""))
+            self.e_device.setText(c.get("DEVICE", ""))
+            self.share_lbl.setText(T("Your backups go to {0} (on this computer: {1}).",
+                                     "<b>//%s/Backup-%s/%s</b>" % (c.get("SERVER"), c.get("NAS_USER"), c.get("DEVICE")),
+                                     smb_url(c) if FLATPAK else os.path.join(c.get("MOUNT", ""), c.get("DEVICE", ""))))
+            self.b_connect.setText(T("Reconnect…"))
+        else:
+            self.r_daily.setChecked(True)
+            self.r_mode["sync"].setChecked(True)
+            self.c_catchup.setChecked(False)
+            self.t_time.setTime(QtCore.QTime(12, 30))
+            self.c_hours.setCurrentIndex(3)
+            self.e_server.setText(guess_nas())
+            self.e_user.setText(os.environ.get("USER", ""))
+            self.e_device.setText(device_name())
+            self.share_lbl.setText("")
+        self.c_tray.setChecked(tray_autostart_on())
+        self.b_forget.setEnabled(set_up)
+        self.b_now.setEnabled(set_up)
+        self.b_open.setEnabled(set_up)
+        self.b_restore.setEnabled(set_up)
+        self.update_buttons()
+        self.changed()
+
+    def add_row(self, path, folder):
+        it = QtWidgets.QTreeWidgetItem([path, ("%s/" % os.path.basename(path.rstrip("/"))) if folder else "Files/" + path.lstrip("/")])
+        it.setIcon(0, QtGui.QIcon.fromTheme("folder" if folder else "text-x-generic"))
+        it.setData(0, E(QtCore.Qt, "ItemDataRole.UserRole"), "folder" if folder else "file")
+        if not os.path.exists(path):
+            it.setToolTip(0, T("Missing: skipped at the next backup (its copy on the NAS stays)"))
+            it.setForeground(0, QtGui.QBrush(QtGui.QColor(COLORS["warn"])))
+        self.items.addTopLevelItem(it)
+        self.items.resizeColumnToContents(0)
+
+    def form_config(self):
+        if not self.cfg:
+            return None
+        c = dict(self.cfg)
+        role = E(QtCore.Qt, "ItemDataRole.UserRole")
+        rows = [self.items.topLevelItem(i) for i in range(self.items.topLevelItemCount())]
+        c["FOLDERS"] = [r.text(0) for r in rows if r.data(0, role) == "folder"]
+        c["FILES"] = [r.text(0) for r in rows if r.data(0, role) == "file"]
+        c["EXCLUDES"] = [x.strip() for x in self.skip.text().split(",") if x.strip()]
+        c["SCHEDULE"] = "hourly" if self.r_hours.isChecked() else "manual" if self.r_manual.isChecked() else "daily"
+        c["TIME"] = self.t_time.time().toString("HH:mm")
+        c["EVERY_HOURS"] = str(self.c_hours.currentData())
+        c["MODE"] = next((m for m, r in self.r_mode.items() if r.isChecked()), "sync")
+        c["CATCHUP"] = "1" if self.c_catchup.isChecked() else "0"
+        c["DEVICE"] = self.e_device.text().strip()
+        return c
+
+    def changes(self):
+        """Human-readable differences between the form and the saved settings."""
+        c, old = self.form_config(), self.cfg
+        out = []
+        if not c:
+            return out
+        for p in c["FOLDERS"]:
+            if p not in old["FOLDERS"]:
+                out.append(("add", T("Back up the folder {0}", p)))
+        for p in c["FILES"]:
+            if p not in old["FILES"]:
+                out.append(("add", T("Back up the file {0}", p)))
+        for p in old["FOLDERS"]:
+            if p not in c["FOLDERS"]:
+                out.append(("remove", T("Stop backing up the folder {0}", p)))
+        for p in old["FILES"]:
+            if p not in c["FILES"]:
+                out.append(("remove", T("Stop backing up the file {0}", p)))
+        if c["EXCLUDES"] != old["EXCLUDES"]:
+            out.append(("change", T("Skip: {0}", ", ".join(c["EXCLUDES"]) or T("only the usual files"))))
+        if (c["SCHEDULE"], c["TIME"], c["EVERY_HOURS"]) != (old.get("SCHEDULE"), old.get("TIME"), old.get("EVERY_HOURS")):
+            out.append(("change", T("When: {0}", schedule_text(c))))
+        if c["CATCHUP"] != (old.get("CATCHUP") or "0"):
+            out.append(("change", T("Missed backups: run automatically") if c["CATCHUP"] == "1" else T("Missed backups: not run")))
+        if c["MODE"] != (old.get("MODE") or "sync"):
+            out.append(("change", T("How to copy: {0}", mode_name(c["MODE"]))))
+        if c["DEVICE"] != old.get("DEVICE"):
+            out.append(("change", T("This computer on the NAS: {0} (new backups go to the folder {0}; the folder {1} stays on the NAS)",
+                                    c["DEVICE"], old.get("DEVICE"))))
+        if self.c_tray.isChecked() != tray_autostart_on():
+            out.append(("change", T("Tray icon at login: on") if self.c_tray.isChecked() else T("Tray icon at login: off")))
+        return out
+
+    def changed(self, *_):
+        ch = self.changes() if self.cfg else []
+        self.b_save.setEnabled(bool(ch))
+        self.b_revert.setEnabled(bool(ch))
+        self.dirty_lbl.setText(N(len(ch), "1 unsaved change", "{0} unsaved changes") if ch else "")
+        self.t_time.setEnabled(self.r_daily.isChecked())
+        self.c_hours.setEnabled(self.r_hours.isChecked())
+        dev = self.e_device.text().strip()
+        if not DEVICE_RE.match(dev):
+            self.device_note.setText("<span style='color:%s'>%s</span>" % (COLORS["bad"], T("Use letters, digits, dots, dashes and underscores.")))
+        elif dev.lower() in BAD_NAMES:
+            self.device_note.setText("<span style='color:%s'>%s</span>" % (COLORS["warn"], T(
+                "<b>Give this computer its own name.</b> Every computer without a name is called “{0}”, "
+                "and they would share one folder on the NAS.", html.escape(dev))))
+        else:
+            self.device_note.setText(T("Each computer has its own folder in your backup share."))
+
+    def update_buttons(self):
+        self.b_remove.setEnabled(bool(self.items.selectedItems()))
+
+    # ---------- what to back up
+
+    def add_paths(self, paths, folders):
+        role = E(QtCore.Qt, "ItemDataRole.UserRole")
+        have = {self.items.topLevelItem(i).text(0) for i in range(self.items.topLevelItemCount())}
+        names = {os.path.basename(self.items.topLevelItem(i).text(0).rstrip("/")) for i in range(self.items.topLevelItemCount())
+                 if self.items.topLevelItem(i).data(0, role) == "folder"}
+        for p in paths:
+            p = os.path.abspath(p)
+            if p in have:
+                continue
+            if folders and os.path.basename(p) in names:
+                QtWidgets.QMessageBox.warning(self, APP, T("You already back up a folder called “{0}”. Two folders with the same name "
+                                                           "would land in the same place on the NAS; rename one, or choose its parent folder.",
+                                                           os.path.basename(p)))
+                continue
+            if folders and os.path.realpath(p) == os.path.realpath(HOME):
+                if not self.ask(T("Back up your whole home folder?"), T("This includes caches and program settings and can be very large. "
+                                "Choosing Documents, Pictures and so on is usually better."), T("Back up everything")):
+                    continue
+            self.add_row(p, folders)
+            names.add(os.path.basename(p))
+        self.changed()
+
+    def add_folder(self):
+        d = QtWidgets.QFileDialog.getExistingDirectory(self, T("Choose a folder to back up"), HOME)
+        if d:
+            self.add_paths([d], folders=True)
+
+    def add_files(self):
+        fs, _ = QtWidgets.QFileDialog.getOpenFileNames(self, T("Choose files to back up"), HOME)
+        if fs:
+            self.add_paths(fs, folders=False)
+
+    def remove_items(self):
+        for it in self.items.selectedItems():
+            self.items.takeTopLevelItem(self.items.indexOfTopLevelItem(it))
+        self.changed()
+
+    # ---------- saving
+
+    def ask(self, title, text, yes, danger=False):
+        box = QtWidgets.QMessageBox(self)
+        box.setWindowTitle(APP)
+        box.setIcon(E(QtWidgets.QMessageBox, "Icon.Warning" if danger else "Icon.Question"))
+        box.setText("<b>%s</b>" % title)
+        box.setInformativeText(text)
+        b_yes = box.addButton(yes, E(QtWidgets.QMessageBox, "ButtonRole.AcceptRole"))
+        b_no = box.addButton(T("Cancel"), E(QtWidgets.QMessageBox, "ButtonRole.RejectRole"))
+        box.setDefaultButton(b_no)
+        box.exec() if hasattr(box, "exec") else box.exec_()
+        return box.clickedButton() is b_yes
+
+    def save(self):
+        ch = self.changes()
+        if not ch:
+            return
+        c = self.form_config()
+        if not c["FOLDERS"] and not c["FILES"]:
+            QtWidgets.QMessageBox.warning(self, APP, T("Choose at least one folder or file to back up."))
+            return
+        if not DEVICE_RE.match(c["DEVICE"]):
+            QtWidgets.QMessageBox.warning(self, APP, T("The computer's name on the NAS uses letters, digits, dots, dashes and underscores."))
+            return
+        text = "<ul>%s</ul>" % "".join("<li>%s</li>" % html.escape(t) for _k, t in ch)
+        if any(k == "remove" for k, _t in ch):
+            text += "<p>%s</p>" % T("Copies of what you stop backing up are removed from the NAS at the next backup. "
+                                    "They stay in the NAS's older versions until those are rotated out.")
+        if not self.ask(T("Save these changes?"), text, T("Save")):
+            return
+        try:
+            save_config(c)
+            tray_autostart(self.c_tray.isChecked())
+        except OSError as e:
+            QtWidgets.QMessageBox.critical(self, APP, T("The settings couldn't be saved: {0}", e))
+            return
+        self.cfg = load_config()
+        self.fill()
+        self.ctl.notify(T("Settings saved"), "%s · %s" % (N(len(ch), "1 change", "{0} changes"), schedule_text(self.cfg)))
+        self.refresh_status()
+
+    def revert(self):
+        self.fill()
+
+    def offer_nas_language(self, mount):
+        """The NAS owner may set a language for new PCs (Desktop Backup on the NAS). Offer it once, if this
+        computer's language was only preselected and not picked."""
+        if not lang_is_auto():
+            return
+        try:
+            if FLATPAK:
+                c = self.cfg or {}
+                smb, host = ghsmb.open_share(c)
+                with smb.open_file(ghsmb.unc(host, "Backup-" + c["NAS_USER"], ".geckoharbor-client.json"),
+                                   mode="r", encoding="utf-8") as f:
+                    code = str(json.load(f).get("language") or "")
+            else:
+                with open(os.path.join(mount, ".geckoharbor-client.json"), encoding="utf-8") as f:
+                    code = str(json.load(f).get("language") or "")
+        except Exception:
+            code = ""
+        names = dict(lang_packs())
+        try:
+            save_lang(LANG)                # asked once: from now on it's this person's choice
+        except OSError:
+            pass
+        if not code or code == LANG or code not in names:
+            return
+        if self.ask(T("Use {0}?", names[code]),
+                    T("Your NAS suggests {0} for GeckoHarbor Backup. You can change the language any time at the bottom of the window.",
+                      names[code]), T("Use {0}", names[code])):
+            try:
+                save_lang(code)
+            except OSError:
+                return
+            self.ctl.relaunch_window()
+
+    def change_lang(self, _index):
+        code = self.c_lang.currentData()
+        if code == LANG:
+            return
+        if self.b_save.isEnabled() and not self.ask(T("Change the language?"), T("Your changes that aren't saved are lost."), T("Change")):
+            self.c_lang.setCurrentIndex(max(self.c_lang.findData(LANG), 0))
+            return
+        try:
+            save_lang(code)
+        except OSError as e:
+            QtWidgets.QMessageBox.critical(self, APP, T("The settings couldn't be saved: {0}", e))
+            return
+        self.ctl.relaunch_window()
+
+    # ---------- NAS connection
+
+    def connect_nas(self):
+        server = self.e_server.text().strip() or "geckoharbor"
+        user = self.e_user.text().strip()
+        pw = self.e_pw.text()
+        if not re.match(r"^[A-Za-z0-9.:-]+$", server):
+            return QtWidgets.QMessageBox.warning(self, APP, T("That doesn't look like a NAS name or address."))
+        if not re.match(r"^[a-z][a-z0-9_-]{0,23}$", user):
+            return QtWidgets.QMessageBox.warning(self, APP, T("NAS user names are lowercase letters, digits, - and _."))
+        if not pw:
+            return QtWidgets.QMessageBox.warning(self, APP, T("Enter the NAS password of {0}.", user))
+        # find the NAS before asking for the administrator password: a name that doesn't resolve can't be mounted
+        # (a name that isn't found takes several seconds: look it up in the background, the window stays responsive)
+        QtWidgets.QApplication.setOverrideCursor(E(QtCore.Qt, "CursorShape.WaitCursor"))
+        self.b_connect.setEnabled(False)
+        self.b_connect.setText(T("Connecting…"))
+        result = []
+        t = threading.Thread(target=lambda: result.append(resolves(server)), daemon=True)
+        t.start()
+        try:
+            while t.is_alive():
+                QtWidgets.QApplication.processEvents(E(QtCore.QEventLoop, "ProcessEventsFlag.AllEvents"), 100)
+                t.join(0.05)
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+            self.b_connect.setEnabled(True)
+            self.b_connect.setText(T("Reconnect…") if self.cfg else T("Connect…"))
+        found = result[0] if result else None
+        if found:
+            server = found
+        else:
+            return QtWidgets.QMessageBox.warning(self, APP, "%s\n\n%s\n\n    %s" % (
+                T("The NAS “{0}” wasn't found on the network.", server),
+                T("Enter its IP address instead (for example 192.168.1.7). Or, if this computer's firewall blocks "
+                  "network discovery (openSUSE Leap does by default), allow it once in a terminal:"),
+                mdns_firewall_command()))
+        if FLATPAK:
+            return self.connect_smb(server, user, pw)
+        if not self.ask(T("Connect to {0}?", "//%s/Backup-%s" % (server, user)),
+                        T("Your NAS password is saved where only the system can read it. Next, enter the administrator password "
+                          "of this computer: it's needed to connect the share."), T("Connect")):
+            return
+        self.b_connect.setEnabled(False)
+        self.b_connect.setText(T("Connecting…"))
+        QtWidgets.QApplication.setOverrideCursor(E(QtCore.Qt, "CursorShape.WaitCursor"))
+        proc = QtCore.QProcess(self)
+        proc.setProcessChannelMode(E(QtCore.QProcess, "ProcessChannelMode.MergedChannels"))
+
+        def done(code, _status):
+            QtWidgets.QApplication.restoreOverrideCursor()
+            out = bytes(proc.readAll()).decode(errors="replace").strip()
+            self.b_connect.setEnabled(True)
+            if code != 0:
+                self.b_connect.setText(T("Reconnect…") if self.cfg else T("Connect…"))
+                QtWidgets.QMessageBox.critical(self, APP, "%s\n\n%s\n\n%s" % (
+                    T("The NAS share couldn't be connected."), out or T("Cancelled."),
+                    T("Check the NAS name, your NAS user and password, and that the NAS owner allowed backups for {0}.", user)))
+                return
+            self.e_pw.clear()
+            first = self.cfg is None
+            c = self.cfg or {"FOLDERS": [d for d in (xdg_dir(k) for k in ("DOCUMENTS", "PICTURES", "MUSIC", "VIDEOS", "DESKTOP")) if d],
+                             "FILES": [], "EXCLUDES": [], "SCHEDULE": "daily", "TIME": "12:30", "EVERY_HOURS": "4"}
+            dev = self.e_device.text().strip()
+            c.update(SERVER=server, NAS_USER=user, MOUNT="/mnt/geckoharbor/%s" % os.environ.get("USER", ""),
+                     DEVICE=dev if DEVICE_RE.match(dev) else device_name())
+            save_config(c)
+            self.cfg = load_config()
+            self.fill()
+            if first:
+                self.tabs.setCurrentIndex(0)
+                QtWidgets.QMessageBox.information(self, APP, T("Connected. Your usual folders are chosen; add or remove folders and files, "
+                                                               "choose when to back up, then click Back up now."))
+            else:
+                self.ctl.notify(T("Connected"), "//%s/Backup-%s" % (server, user))
+            self.refresh_status()
+            self.offer_nas_language(c.get("MOUNT", ""))
+
+        proc.finished.connect(done)
+        proc.start(ROOT_CMD[0], ROOT_CMD[1:] + [HELPER, "setup", server, user])
+        proc.write((pw + "\n").encode())
+        proc.closeWriteChannel()
+
+    def connect_smb(self, server, user, pw):
+        """Flatpak: check the login on \\\\server\\Backup-user, save the password in the password store, save the settings."""
+        self.b_connect.setEnabled(False)
+        self.b_connect.setText(T("Connecting…"))
+        QtWidgets.QApplication.setOverrideCursor(E(QtCore.Qt, "CursorShape.WaitCursor"))
+        result = []
+        th = threading.Thread(target=lambda: result.append(ghsmb.test_login(server, user, pw)), daemon=True)
+        th.start()
+        try:
+            while th.is_alive():
+                QtWidgets.QApplication.processEvents(E(QtCore.QEventLoop, "ProcessEventsFlag.AllEvents"), 100)
+                th.join(0.05)
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+            self.b_connect.setEnabled(True)
+            self.b_connect.setText(T("Reconnect…") if self.cfg else T("Connect…"))
+        why = result[0] if result else T("Cancelled.")
+        if why:
+            QtWidgets.QMessageBox.critical(self, APP, "%s\n\n%s\n\n%s" % (
+                T("The NAS share couldn't be connected."), why,
+                T("Check the NAS name, your NAS user and password, and that the NAS owner allowed backups for {0}.", user)))
+            return
+        ghsmb.save_password(server, user, pw)
+        self.e_pw.clear()
+        first = self.cfg is None
+        c = self.cfg or {"FOLDERS": [d for d in (xdg_dir(k) for k in ("DOCUMENTS", "PICTURES", "MUSIC", "VIDEOS", "DESKTOP")) if d],
+                         "FILES": [], "EXCLUDES": [], "SCHEDULE": "daily", "TIME": "12:30", "EVERY_HOURS": "4"}
+        dev = self.e_device.text().strip()
+        c.update(SERVER=server, NAS_USER=user, MOUNT="", DEVICE=dev if DEVICE_RE.match(dev) else device_name())
+        save_config(c)
+        self.cfg = load_config()
+        self.fill()
+        if first:
+            self.tabs.setCurrentIndex(0)
+            QtWidgets.QMessageBox.information(self, APP, T("Connected. Your usual folders are chosen; add or remove folders and files, "
+                                                           "choose when to back up, then click Back up now."))
+        else:
+            self.ctl.notify(T("Connected"), "//%s/Backup-%s" % (server, user))
+        self.refresh_status()
+        self.offer_nas_language(None)
+
+    def forget(self):
+        if not self.ask(T("Remove GeckoHarbor Backup from this computer?"),
+                        T("Backups stop, and the saved NAS password and share are removed from this computer. "
+                          "Your backups and their versions stay on the NAS."), T("Remove"), danger=True):
+            return
+        if FLATPAK:
+            ghsmb.forget_password()
+            portal_autostart(False)
+        else:
+            run(["systemctl", "--user", "disable", "--now", "geckoharbor-backup.timer"])
+            try:
+                os.remove(os.path.join(TIMER_DROPIN, "time.conf"))
+            except OSError:
+                pass
+            code, out, err = run(ROOT_CMD + [HELPER, "remove"], timeout=120)
+        try:
+            os.remove(CONF)
+        except OSError:
+            pass
+        self.cfg = None
+        self.fill()
+        self.refresh_status()
+        QtWidgets.QMessageBox.information(self, APP, T("Removed. Your backups stay on the NAS. To remove the program too, "
+                                                       "uninstall geckoharbor-backup-client in Discover or Software.")
+                                          .replace("geckoharbor-backup-client", "GeckoHarbor Backup" if FLATPAK else "geckoharbor-backup-client"))
+
+    # ---------- status
+
+    def refresh_status(self):
+        s = read_status()
+        level, head, lines = summarize(self.cfg, s)
+        self.s_icon.setPixmap(badge_icon(level, int(time.time())).pixmap(48, 48))
+        self.s_head.setText(head)
+        self.s_detail.setText("\n".join(l for l in lines if l))
+        running = s.get("state") in ("running", "connecting")
+        self.s_bar.setVisible(running)
+        if running:
+            total = max(int(s.get("total") or 1), 1)
+            self.s_bar.setRange(0, total)
+            self.s_bar.setValue(max(int(s.get("index") or 0) - 1, 0))
+            self.s_bar.setFormat(T("{0} of {1}", s.get("index") or 0, total))
+        self.b_now.setEnabled(bool(self.cfg) and not running)
+        self.b_now.setText(T("Backing up…") if running else T("Back up now"))
+
+    def closeEvent(self, ev):
+        if self.b_save.isEnabled() and not self.ask(T("Close without saving?"), T("You have changes that aren't saved."), T("Close")):
+            ev.ignore()
+            return
+        ev.accept()
+        self.ctl.window_closed()
+
+
+def schedule_text(c):
+    m = c.get("SCHEDULE", "daily")
+    if m == "manual":
+        return T("Only when you click Back up now")
+    if m == "hourly":
+        return N(int(c.get("EVERY_HOURS") or 4), "every hour", "every {0} hours")
+    return T("every day at {0}", c.get("TIME", "12:30"))
+
+
+def choose_language(parent=None, preselect="en"):
+    """The first start: choose the language (the computer's own is preselected).
+    Returns (code, picked): picked is False when the preselection was simply accepted; code is None if closed."""
+    dlg = QtWidgets.QDialog(parent)
+    dlg.setWindowTitle(APP)
+    dlg.setWindowIcon(base_icon())
+    v = QtWidgets.QVBoxLayout(dlg)
+    head = QtWidgets.QLabel("<b>Choose your language</b><br>Elige tu idioma · Sprache wählen · अपनी भाषा चुनें")
+    v.addWidget(head)
+    lst = QtWidgets.QListWidget()
+    for code, name in lang_packs():
+        it = QtWidgets.QListWidgetItem(QtGui.QIcon.fromTheme("preferences-desktop-locale"), name)
+        it.setData(E(QtCore.Qt, "ItemDataRole.UserRole"), code)
+        lst.addItem(it)
+    codes = [lst.item(i).data(E(QtCore.Qt, "ItemDataRole.UserRole")) for i in range(lst.count())]
+    start = codes.index(preselect) if preselect in codes else 0
+    lst.setMinimumHeight(lst.sizeHintForRow(0) * (lst.count() + 1))
+    lst.itemDoubleClicked.connect(lambda *_: dlg.accept())
+    v.addWidget(lst)
+    note = QtWidgets.QLabel()
+    v.addWidget(note)
+    bb = QtWidgets.QDialogButtonBox()
+    b_ok = bb.addButton("OK", E(QtWidgets.QDialogButtonBox, "ButtonRole.AcceptRole"))
+    bb.accepted.connect(dlg.accept)
+    v.addWidget(bb)
+
+    def preview(row):                      # the dialog's own text in the language being chosen
+        load_lang(lst.item(row).data(E(QtCore.Qt, "ItemDataRole.UserRole")) if row >= 0 else "en")
+        note.setText(T("You can change it later at the bottom of the window."))
+        b_ok.setText(T("Continue"))
+
+    lst.currentRowChanged.connect(preview)
+    lst.setCurrentRow(start)
+    preview(start)
+    ok = dlg.exec() if hasattr(dlg, "exec") else dlg.exec_()
+    code = lst.currentItem().data(E(QtCore.Qt, "ItemDataRole.UserRole"))
+    return (code, lst.currentRow() != start) if ok else (None, False)
+
+
+BAD_NAMES = {"", "localhost", "localhost.localdomain", "linux", "(none)"}
+DEVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+
+
+def device_name():
+    """This computer's folder name on the NAS: its hostname, or linux-<machine id> when it has none of its own
+    (many fresh installs are all called localhost, and would share one folder on the NAS)."""
+    code, out, _ = run(["hostnamectl", "--static"])
+    h = out.strip() if code == 0 else ""
+    if not h:
+        h = socket.gethostname()
+    h = h.split(".")[0]
+    if h.lower() in BAD_NAMES:
+        try:
+            with open("/etc/machine-id") as f:
+                h = "linux-" + f.read().strip()[:6]
+        except OSError:
+            h = "linux-pc"
+    h = re.sub(r"[^A-Za-z0-9._-]", "-", h)[:63]
+    return h if DEVICE_RE.match(h) else "linux-pc"
+
+
+def mdns_firewall_command():
+    """The command that lets network discovery (mDNS) through this computer's firewall."""
+    if not shutil.which("firewall-cmd") and shutil.which("ufw"):      # Linux Mint, Ubuntu
+        return "sudo ufw allow 5353/udp"
+    return "sudo firewall-cmd --permanent --add-service=mdns && sudo firewall-cmd --reload"
+
+
+def resolves(name):
+    """The name to connect to, or None when this computer can't find the NAS. An address is used as it is; a name
+    needs DNS or mDNS, and a bare name that only mDNS knows becomes <name>.local (geckoharbor -> geckoharbor.local)."""
+    if re.match(r"^[\d.]+$", name) or ":" in name:
+        return name
+    for n in ([name, name + ".local"] if "." not in name else [name]):
+        try:
+            socket.getaddrinfo(n, 445)
+            return n
+        except OSError:
+            pass
+        if FLATPAK and n.endswith(".local") and ghsmb.resolve_host(n):
+            return n                       # found through Avahi (the Flatpak runtime has no mDNS)
+    return None
+
+
+def guess_nas():
+    for n in ("geckoharbor", "geckoharbor.local"):
+        try:
+            socket.getaddrinfo(n, 445)
+            return n
+        except OSError:
+            pass
+    return "geckoharbor"
+
+
+# ------------------------------------------------------------------ the application: tray + window, one per user
+
+class Controller(QtCore.QObject):
+    def __init__(self, app, tray_only):
+        super().__init__()
+        self.app = app
+        self.win = None
+        self.tray = None
+        self.last = None
+        self.phase = 0
+        self.menu = None
+        self.translator = None
+        self.set_qt_language()
+        if QtWidgets.QSystemTrayIcon.isSystemTrayAvailable() and (not FLATPAK or not tray_only or tray_autostart_on()):
+            self.tray = QtWidgets.QSystemTrayIcon(badge_icon("none"))
+            self.build_menu()
+            self.tray.activated.connect(self.tray_clicked)
+            self.tray.show()
+        elif tray_only and not FLATPAK:
+            sys.exit(0)                    # nowhere to show it (for example GNOME without AppIndicator)
+        self.timer = QtCore.QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(1500)
+        self.tick()
+        if not tray_only:
+            self.show_window()
+
+    def build_menu(self):
+        m = QtWidgets.QMenu()
+        self.a_now = m.addAction(QtGui.QIcon.fromTheme("document-save"), T("Back up now"))
+        self.a_now.triggered.connect(self.backup_now)
+        m.addAction(QtGui.QIcon.fromTheme("folder-open"), T("Open my backups")).triggered.connect(self.open_backups)
+        m.addAction(QtGui.QIcon.fromTheme("edit-undo"), T("Restore files…")).triggered.connect(self.restore)
+        m.addAction(base_icon(), T("Open GeckoHarbor Backup")).triggered.connect(self.show_window)
+        m.addSeparator()
+        m.addAction(QtGui.QIcon.fromTheme("application-exit"), T("Hide the tray icon")).triggered.connect(self.quit_tray)
+        self.tray.setContextMenu(m)
+        if self.menu is not None:
+            self.menu.deleteLater()
+        self.menu = m                      # keep a reference: the tray doesn't own the menu
+
+    def set_qt_language(self):
+        """Qt's own texts (standard buttons, file dialogs) in the chosen language, when Qt has them."""
+        if self.translator is not None:
+            self.app.removeTranslator(self.translator)
+            self.translator = None
+        if LANG == "en":
+            return
+        tr = QtCore.QTranslator(self.app)
+        path = QtCore.QLibraryInfo.path(QtCore.QLibraryInfo.LibraryPath.TranslationsPath) if QT6 \
+            else QtCore.QLibraryInfo.location(QtCore.QLibraryInfo.TranslationsPath)
+        if tr.load("qtbase_" + LANG, path):
+            self.app.installTranslator(tr)
+            self.translator = tr
+        self.app.setLayoutDirection(E(QtCore.Qt, "LayoutDirection.LeftToRight"))
+
+    def tray_clicked(self, reason):
+        if reason == E(QtWidgets.QSystemTrayIcon, "ActivationReason.Trigger"):
+            self.show_window()
+
+    def show_window(self):
+        if self.win is None:
+            if chosen_lang() is None:      # the first start: choose the language before anything else
+                code, picked = choose_language(preselect=system_lang())
+                try:
+                    save_lang(code or "en", auto=not picked)
+                except OSError:
+                    load_lang(code or "en")
+                self.language_changed()
+            self.win = Window(self)
+        self.win.show()
+        self.win.raise_()
+        self.win.activateWindow()
+
+    def language_changed(self):
+        self.set_qt_language()
+        if self.tray:
+            self.build_menu()
+        self.tick()
+
+    def relaunch_window(self):
+        """The language changed: the same window again, built in the new language, where it was."""
+        old = self.win
+        geo = old.saveGeometry() if old else None
+        tab = old.tabs.currentIndex() if old else 0
+        self.language_changed()
+        self.win = Window(self)
+        if geo is not None:
+            self.win.restoreGeometry(geo)
+        if self.win.tabs.isTabEnabled(tab):
+            self.win.tabs.setCurrentIndex(tab)
+        self.win.show()
+        if old:
+            old.b_save.setEnabled(False)   # its changes were given up when the language was changed
+            old.hide()
+            old.deleteLater()
+
+    def window_closed(self):
+        self.win = None
+        if self.tray is None and not (FLATPAK and schedule_active()):
+            self.app.quit()
+
+    def quit_tray(self):
+        if self.tray:
+            self.tray.hide()
+        if self.win is None:
+            self.app.quit()
+        self.tray = None
+
+    def notify(self, title, text):
+        if self.tray:
+            self.tray.showMessage(title, text, base_icon(), 5000)
+
+    def backup_now(self):
+        c = load_config()
+        if not c:
+            return self.show_window()
+        if FLATPAK:
+            start_engine()
+            self.notify(T("Backing up"), T("to {0}", "//%s/Backup-%s" % (c.get("SERVER"), c.get("NAS_USER"))))
+            QtCore.QTimer.singleShot(800, self.tick)
+            return
+        code, _o, _e = run(["systemctl", "--user", "start", "--no-block", "geckoharbor-backup.service"])
+        if code != 0:                      # no systemd user session: run it directly
+            subprocess.Popen([ENGINE, "run"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.notify(T("Backing up"), T("to {0}", "//%s/Backup-%s" % (c.get("SERVER"), c.get("NAS_USER"))))
+        QtCore.QTimer.singleShot(800, self.tick)
+
+    def restore(self):
+        """The Restore window. The share of earlier versions is connected once if this computer doesn't have it yet."""
+        c = load_config()
+        if not c:
+            return
+        self.show_window()
+        if FLATPAK:
+            dlg = SmbRestoreDialog(self.win, c)
+            return dlg.exec()
+        vd = versions_dir(c)
+        if not os.path.exists(vd):
+            if not self.win.ask(T("Connect the earlier versions?"),
+                                T("To restore from earlier versions, the NAS's read-only share of them is connected once. "
+                                  "Enter the administrator password of this computer next."), T("Connect")):
+                return
+            QtWidgets.QApplication.setOverrideCursor(E(QtCore.Qt, "CursorShape.WaitCursor"))
+            try:
+                code, out, err = run(ROOT_CMD + [HELPER, "versions", c.get("SERVER", ""), c.get("NAS_USER", "")], timeout=120)
+            finally:
+                QtWidgets.QApplication.restoreOverrideCursor()
+            if code != 0:
+                QtWidgets.QMessageBox.warning(self.win, APP, "%s\n\n%s" % (T("The earlier versions couldn't be connected."), (err or out).strip()))
+        RestoreDialog(self.win, c).exec() if hasattr(QtWidgets.QDialog, "exec") else RestoreDialog(self.win, c).exec_()
+
+    def open_backups(self):
+        c = load_config()
+        if c and FLATPAK:                  # the file manager opens the share itself (Dolphin: KIO smb)
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl(smb_url(c)))
+        elif c:
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(os.path.join(c.get("MOUNT", ""), c.get("DEVICE", ""))))
+
+    def tick(self):
+        c = load_config()
+        s = read_status()
+        if FLATPAK and c and s.get("state") not in ("running", "connecting"):
+            act = ghsmb.decide(c)          # a scheduled time has come, or one was missed (see ghsmb.decide)
+            if act in ("scheduled", "catch-up"):
+                start_engine(act)
+                s = read_status()
+        level, head, lines = summarize(c, s)
+        self.phase += 1
+        if self.tray:
+            self.tray.setIcon(badge_icon(level, self.phase))
+            self.tray.setToolTip("%s\n%s%s" % (APP, head, "".join("\n" + l for l in lines if l)))
+            self.a_now.setEnabled(bool(c) and level != "running")
+            key = (s.get("result"), s.get("finished"))
+            if self.last is not None and key != self.last and s.get("state") == "idle" and s.get("result") == "ok":
+                self.notify(T("Backup finished"), (lines[0] if lines else head))
+            elif FLATPAK and self.last is not None and key != self.last and s.get("state") == "idle" and \
+                    s.get("result") in ("failed", "partial", "unreachable"):
+                # the rsync engine notifies by itself; ghsmb.py has no notify-send in the sandbox
+                self.notify({"failed": T("The backup failed"), "partial": T("The backup was incomplete"),
+                             "unreachable": T("Backup didn't run")}[s["result"]], s.get("message", ""))
+            self.last = key
+        if self.win:
+            self.win.refresh_status()
+
+
+def main():
+    tray_only = "--tray" in sys.argv[1:]
+    if "--version" in sys.argv[1:]:
+        print(VERSION)
+        return 0
+    load_lang(chosen_lang())
+    app = QtWidgets.QApplication(sys.argv)
+    app.setApplicationName(APP)
+    app.setDesktopFileName("com.geckoharbor.Backup")
+    app.setQuitOnLastWindowClosed(False)
+    app.setWindowIcon(base_icon())
+    # one instance per user: a second start asks the running one to show its window
+    name = "geckoharbor-backup-%d" % os.getuid()
+    sock = QtNetwork.QLocalSocket()
+    sock.connectToServer(name)
+    if sock.waitForConnected(500):
+        sock.write(b"tray" if tray_only else b"show")
+        sock.waitForBytesWritten(500)
+        return 0
+    QtNetwork.QLocalServer.removeServer(name)
+    server = QtNetwork.QLocalServer()
+    server.listen(name)
+    ctl = Controller(app, tray_only)
+
+    def incoming():
+        c = server.nextPendingConnection()
+        c.waitForReadyRead(500)
+        if bytes(c.readAll()) == b"show":
+            ctl.show_window()
+        c.close()
+
+    server.newConnection.connect(incoming)
+    return app.exec() if hasattr(app, "exec") else app.exec_()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

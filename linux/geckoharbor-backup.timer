@@ -1,0 +1,12 @@
+[Unit]
+Description=GeckoHarbor Backup, every day (the time is set by geckoharbor-backup-setup)
+
+[Timer]
+# the scheduled service tells a late start (missed while off or asleep) from an on-time one
+Unit=geckoharbor-backup-scheduled.service
+OnCalendar=*-*-* 12:30:00
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

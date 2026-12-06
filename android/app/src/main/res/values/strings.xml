@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">GeckoHarbor</string>
+    <string name="channel_backup">Photo backup</string>
+    <string name="channel_backup_desc">Progress while photos are backed up to your NAS</string>
+    <string name="channel_alerts">NAS alerts</string>
+    <string name="channel_alerts_desc">Problems your NAS finds (disks, pools, backups) and when they are fixed</string>
+</resources>

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <!-- a phone and an arrow down into the NAS -->
+    <path android:fillColor="#00000000" android:strokeColor="#E0F2FE" android:strokeWidth="4"
+        android:pathData="M38,30h22a4,4 0 0 1 4,4v34a4,4 0 0 1 -4,4h-22a4,4 0 0 1 -4,-4v-34a4,4 0 0 1 4,-4z" />
+    <path android:fillColor="#FDE68A" android:pathData="M49,64m-2.5,0a2.5,2.5 0 1 1 5,0a2.5,2.5 0 1 1 -5,0" />
+    <path android:fillColor="#00000000" android:strokeColor="#FDE68A" android:strokeWidth="4" android:strokeLineCap="round"
+        android:strokeLineJoin="round" android:pathData="M72,40v20M66,54l6,6 6,-6" />
+    <path android:fillColor="#00000000" android:strokeColor="#A5F3FC" android:strokeWidth="4" android:strokeLineCap="round"
+        android:pathData="M60,78h20" />
+</vector>

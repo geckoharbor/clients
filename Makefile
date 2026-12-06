@@ -9,6 +9,7 @@
 #                     DesktopClient-<version>.zip                       (+ .asc): the folder the NAS shares
 #                     SHA256SUMS                                        (+ .asc)
 #   make flatpak-src   the Flatpak build folder (dist/flatpak); build it with flatpak-builder, see flatpak/README.md
+#   make android-test  the Android app's unit tests (needs the Android SDK, sdk.dir in android/local.properties)
 #
 # The versions: Version and Release in linux/geckoharbor-backup-client.spec (Linux, and the release), and
 # $GhVersion in DesktopClient/Windows/GeckoHarbor-Backup-Common.ps1 (Windows).
@@ -28,7 +29,7 @@ WINZIP = $(OUT)/GeckoHarbor-Backup-Windows-$(WIN_VERSION).zip
 DCZIP = $(OUT)/DesktopClient-$(VERSION).zip
 DCDIR = dist/DesktopClient-$(VERSION)
 
-.PHONY: check test release flatpak-src version
+.PHONY: check test release flatpak-src android-test version
 
 version:
 	@echo "Linux $(VERSION), Windows $(WIN_VERSION)"
@@ -80,3 +81,6 @@ release: test $(RPM) $(DEB) $(WINZIP) $(DCZIP)
 
 flatpak-src:
 	python3 tools/flatpak_manifest.py dist/flatpak
+
+android-test:
+	cd android && ./gradlew testDebugUnitTest

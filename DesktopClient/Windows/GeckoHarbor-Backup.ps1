@@ -44,8 +44,20 @@ function Write-NasStatus($c, $target, $result, $started, $finished, $files, $byt
 
 # ------------------------------------------------------------------ install
 
+function Stop-GhApp {
+    # the window and tray icon of this user (a backup that is running is the scheduled task, not this: it isn't touched)
+    $procs = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -like "*GeckoHarbor-Backup-App.ps1*" -and $_.ProcessId -ne $PID })
+    if ($procs.Count) {
+        Write-Host "Closing GeckoHarbor Backup before the update..."
+        $procs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        Start-Sleep -Seconds 2
+    }
+}
+
 function Do-Install {
     Write-Host "Installing GeckoHarbor Backup for $env:USERNAME..." -ForegroundColor Cyan
+    Stop-GhApp                                   # an update: the new files replace ones the old window isn't using
     New-Item -ItemType Directory -Force -Path $GhDir | Out-Null
     foreach ($f in $ClientFiles) {
         $src = Join-Path $PSScriptRoot $f

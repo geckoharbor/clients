@@ -1,0 +1,7 @@
+#!/bin/sh
+# GeckoHarbor Backup: before an update, close the running window and tray icon (see close-app.sh)
+set -e
+if [ "$1" = upgrade ]; then
+@CLOSE_APP@
+fi
+exit 0

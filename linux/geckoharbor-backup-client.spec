@@ -8,7 +8,7 @@
 
 Name:           geckoharbor-backup-client
 Version:        1.9
-Release:        2
+Release:        3
 Summary:        Back up your folders to a GeckoHarbor NAS
 License:        GPL-3.0-or-later
 URL:            https://geckoharbor.com
@@ -27,6 +27,7 @@ Source10:       geckoharbor-backup-lang.tar
 Source11:       geckoharbor-backup-scheduled.service
 Source12:       geckoharbor-backup-catchup.service
 Source13:       geckoharbor-backup-catchup.timer
+Source14:       close-app.sh
 BuildArch:      noarch
 Requires:       bash
 Requires:       cifs-utils
@@ -53,6 +54,12 @@ when, and whether missed backups run automatically; the Logs tab lists every
 backup. A tray icon shows the state of the backup; hover over it to see
 what's happening. In English, Spanish, German or Hindi, chosen at the first
 start. For openSUSE Tumbleweed and Leap.
+
+%pre
+# an update ($1 is 2 or more): close the running window and tray icon first (the same as debian/preinst)
+if [ "$1" -ge 2 ]; then
+%(cat %{SOURCE14})
+fi
 
 %prep
 %setup -q -c -T -a 10
@@ -106,6 +113,9 @@ install -m0644 lang/*.json %{buildroot}%{_datadir}/geckoharbor-backup/lang/
 %{_datadir}/geckoharbor-backup
 
 %changelog
+* Sun Dec 06 2026 gumshoetech <gumshoetech@proton.me> - 1.9-3
+- An update closes the running window and tray icon before it installs,
+  so the new version is what opens next (a running backup isn't touched)
 * Sun Dec 06 2026 gumshoetech <gumshoetech@proton.me> - 1.9-2
 - No change to this package: the release also has the Android app
   (GeckoHarbor.apk), signed with the GeckoHarbor app signing key

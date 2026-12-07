@@ -3,7 +3,7 @@
 # Settings, the live status file, the text the tray icon shows, the schedule and the tray autostart.
 # Windows PowerShell 5.1 (no PowerShell 7 syntax).
 
-$GhVersion = "1.6"
+$GhVersion = "1.7"
 $GhApp = "GeckoHarbor Backup"
 $GhDir = Join-Path $env:LOCALAPPDATA "GeckoHarbor\Backup"
 $GhConfigFile = Join-Path $GhDir "config.json"

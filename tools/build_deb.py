@@ -104,6 +104,10 @@ def main():
         for name, content in (("control", control), ("md5sums", "".join(md5)), ("conffiles", "\n".join(CONFFILES) + "\n")):
             b = content.encode()
             tar.addfile(info("./" + name, len(b), 0o644), io.BytesIO(b))
+        # before an update: close the running window and tray icon (the same as the RPM's %pre)
+        close = "\n".join("    " + l for l in open(os.path.join(O, "close-app.sh")).read().splitlines() if l.strip())
+        b = open(os.path.join(ROOT, "debian", "preinst")).read().replace("@CLOSE_APP@", close).encode()
+        tar.addfile(info("./preinst", len(b), 0o755), io.BytesIO(b))
 
     def member(name, content):
         hdr = f"{name:<16}{mtime:<12}{0:<6}{0:<6}{'100644':<8}{len(content):<10}`\n".encode()

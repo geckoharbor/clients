@@ -3,7 +3,7 @@
 # Settings, the live status file, the text the tray icon shows, the schedule and the tray autostart.
 # Windows PowerShell 5.1 (no PowerShell 7 syntax).
 
-$GhVersion = "1.7"
+$GhVersion = "1.8"
 $GhApp = "GeckoHarbor Backup"
 $GhDir = Join-Path $env:LOCALAPPDATA "GeckoHarbor\Backup"
 $GhConfigFile = Join-Path $GhDir "config.json"
@@ -21,6 +21,8 @@ $GhRunNowFile = Join-Path $GhDir "run-now"                   # "Back up now" sta
 $GhCatchUpTask = "GeckoHarbor Desktop Backup (missed backups)"
 $GhGrace = 20 * 60          # a scheduled backup starting later than this after its time was missed
 $GhHistoryKeep = 500
+$GhLogsDir = Join-Path $GhDir "logs"                         # each backup's full log, <started>.log (the Logs tab)
+$GhLogsKeep = 30
 
 # ------------------------------------------------------------------ language
 # English is built in; a language pack is lang\<code>.json next to these scripts (English text -> translation,
@@ -204,12 +206,25 @@ function Get-GhHandled($c) {
     return [int64]$h
 }
 
-function Add-GhHistory($trigger, $result, $started, $finished, $files, $bytes, $errors, $message, $slot) {
+function Save-GhRunLog($started, $parts) {
+    # this backup's full log (last.log and the robocopy logs), kept as logs\<started>.log for the Logs tab; its name
+    try {
+        New-Item -ItemType Directory -Force -Path $GhLogsDir | Out-Null
+        $name = "$started.log"
+        $text = foreach ($p in $parts) { if (Test-Path -LiteralPath $p) { "== $(Split-Path $p -Leaf)"; Get-Content -LiteralPath $p -Raw -ErrorAction SilentlyContinue } }
+        [IO.File]::WriteAllText((Join-Path $GhLogsDir $name), (($text | Where-Object { $_ }) -join "`r`n"), $GhUtf8)
+        Get-ChildItem -LiteralPath $GhLogsDir -Filter "*.log" | Where-Object { $_.BaseName -match '^\d+$' } |
+            Sort-Object { [int64]$_.BaseName } | Select-Object -SkipLast $GhLogsKeep | Remove-Item -Force -ErrorAction SilentlyContinue
+        return $name
+    } catch { return $null }
+}
+
+function Add-GhHistory($trigger, $result, $started, $finished, $files, $bytes, $errors, $message, $slot, $log = $null) {
     # one line for the Logs tab; the file keeps the newest $GhHistoryKeep lines
     try {
         New-Item -ItemType Directory -Force -Path $GhDir | Out-Null
         $o = [ordered]@{ device = $env:COMPUTERNAME; trigger = $trigger; result = $result; started = $started; finished = $finished
-            files = [int64]$files; bytes = [int64]$bytes; errors = [int]$errors; message = "$message"; slot = $slot }
+            files = [int64]$files; bytes = [int64]$bytes; errors = [int]$errors; message = "$message"; slot = $slot; log = $log }
         [IO.File]::AppendAllText($GhHistoryFile, (($o | ConvertTo-Json -Compress) + "`n"), $GhUtf8)
         $lines = [IO.File]::ReadAllLines($GhHistoryFile, $GhUtf8)
         if ($lines.Count -gt ($GhHistoryKeep + 50)) { [IO.File]::WriteAllLines($GhHistoryFile, [string[]]($lines | Select-Object -Last $GhHistoryKeep), $GhUtf8) }

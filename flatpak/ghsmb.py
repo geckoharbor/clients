@@ -32,13 +32,14 @@ import json
 import os
 import re
 import shlex
+import shutil
 import socket
 import stat as stat_mod
 import subprocess
 import sys
 import time
 
-VERSION = "1.9"
+VERSION = "1.10"
 HOME = os.path.expanduser("~")
 CONF_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "geckoharbor-backup")
 CONF = os.path.join(CONF_DIR, "config")
@@ -49,6 +50,8 @@ ATTEMPT = os.path.join(STATE, "last-attempt")
 HISTORY = os.path.join(STATE, "history.jsonl")          # the same lines as the rsync engine writes (the Logs tab)
 SCHED_STATE = os.path.join(STATE, "schedule-state")     # HANDLED=<the latest scheduled time covered>
 HISTORY_KEEP = 500
+LOGS_DIR = os.path.join(STATE, "logs")                  # each backup's full log, <started>.log (the Logs tab shows it)
+LOGS_KEEP = 30
 GRACE = 20 * 60             # a scheduled backup starting later than this after its time was missed
 RETRY = 10 * 60             # a missed backup is tried again this often while the NAS can't be reached
 PW_FILE = os.path.join(CONF_DIR, "nas-password")
@@ -322,14 +325,14 @@ def device_of(c):
     return c.get("DEVICE") or socket.gethostname().split(".")[0] or "linux-pc"
 
 
-def history_add(device, trigger, result, started, finished, files=0, nbytes=0, errors=0, message="", slot=None):
+def history_add(device, trigger, result, started, finished, files=0, nbytes=0, errors=0, message="", slot=None, log=None):
     """One line for the Logs tab (the file is trimmed to the newest HISTORY_KEEP lines)."""
     try:
         os.makedirs(STATE, exist_ok=True)
         with open(HISTORY, "a", encoding="utf-8") as f:
             f.write(json.dumps({"device": device, "trigger": trigger, "result": result, "started": started,
                                 "finished": finished, "files": files, "bytes": nbytes, "errors": errors,
-                                "message": message, "slot": slot}) + "\n")
+                                "message": message, "slot": slot, "log": log}) + "\n")
         with open(HISTORY, encoding="utf-8", errors="replace") as f:
             lines = f.readlines()
         if len(lines) > HISTORY_KEEP + 50:
@@ -390,6 +393,22 @@ class Run:
         self.mode = c.get("MODE") if c.get("MODE") in ("add", "keep") else "sync"
         self.last_progress = 0
         self.log = open(LOG, "w")
+        self.log.write("GeckoHarbor Backup %s (Flatpak) on %s, %s, started by: %s, to //%s/%s (%s)\n" % (
+            VERSION, self.device, time.strftime("%Y-%m-%d %H:%M:%S"), trigger, self.name, self.share, self.mode))
+
+    def keep_log(self):
+        """This backup's full log, kept as logs/<started>.log for the Logs tab (the newest LOGS_KEEP); its name."""
+        try:
+            self.log.flush()
+            os.makedirs(LOGS_DIR, exist_ok=True)
+            name = "%d.log" % self.started
+            shutil.copyfile(LOG, os.path.join(LOGS_DIR, name))
+            old = sorted((f for f in os.listdir(LOGS_DIR) if re.match(r"^\d+\.log$", f)), key=lambda f: int(f[:-4]))
+            for f in old[:-LOGS_KEEP]:
+                os.remove(os.path.join(LOGS_DIR, f))
+            return name
+        except OSError:
+            return None
 
     def logline(self, s):
         self.log.write(s + "\n")
@@ -592,7 +611,7 @@ class Run:
             self.logline("The NAS share //%s/%s isn't reachable: %s" % (self.name, self.share, err))
             self.progress("idle", t("The NAS {0} wasn't reachable", self.name), "unreachable", int(time.time()))
             history_add(self.device, self.trigger, "unreachable", self.started, int(time.time()),
-                        message=t("The NAS {0} wasn't reachable", self.name), slot=self.slot)
+                        message=t("The NAS {0} wasn't reachable", self.name), slot=self.slot, log=self.keep_log())
             return 2
         self.nas_status("running", None, "Backing up")
         failed, msg, lmsg, skipped = False, "", "", []
@@ -641,7 +660,7 @@ class Run:
         self.progress("idle", lmsg or msg, result, finished)
         self.logline("%s: %s (%d files, %d bytes copied)" % (result, msg, self.files, self.bytes))
         history_add(self.device, self.trigger, result, self.started, finished, self.files, self.bytes, self.errors,
-                    lmsg or msg, self.slot)
+                    lmsg or msg, self.slot, self.keep_log())
         if result != "failed":          # it copied (even partly): it covers the scheduled times up to its start
             set_handled(self.slot)
         return 1 if failed else 0

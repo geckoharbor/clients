@@ -7,8 +7,8 @@
 %{!?_userunitdir: %global _userunitdir %{_prefix}/lib/systemd/user}
 
 Name:           geckoharbor-backup-client
-Version:        1.9
-Release:        3
+Version:        1.10
+Release:        1
 Summary:        Back up your folders to a GeckoHarbor NAS
 License:        GPL-3.0-or-later
 URL:            https://geckoharbor.com
@@ -113,6 +113,9 @@ install -m0644 lang/*.json %{buildroot}%{_datadir}/geckoharbor-backup/lang/
 %{_datadir}/geckoharbor-backup
 
 %changelog
+* Sun Dec 06 2026 gumshoetech <gumshoetech@proton.me> - 1.10-1
+- Logs tab: the full log of each backup under the list (the newest is shown
+  at once; click another backup to see its log). The newest 30 are kept.
 * Sun Dec 06 2026 gumshoetech <gumshoetech@proton.me> - 1.9-3
 - An update closes the running window and tray icon before it installs,
   so the new version is what opens next (a running backup isn't touched)

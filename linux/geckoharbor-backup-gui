@@ -40,7 +40,7 @@ except ImportError:                       # Leap 15.6
     QT6 = False
 
 APP = "GeckoHarbor Backup"
-VERSION = "1.9"
+VERSION = "1.10"
 # Inside the Flatpak (com.geckoharbor.Backup) there's no root, mount or systemd: the NAS is reached over SMB by
 # ghsmb.py (bundled), the password goes to the desktop's password store, and this program (the tray icon,
 # started at login through the background portal) runs the schedule itself.
@@ -55,6 +55,7 @@ STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".lo
 STATUS = os.path.join(STATE, "status.json")
 LOG = os.path.join(STATE, "last.log")
 HISTORY = os.path.join(STATE, "history.jsonl")    # every backup and missed time, written by the engines (Logs tab)
+LOGS_DIR = os.path.join(STATE, "logs")           # each backup's full log, <started>.log (Logs tab)
 TIMER_DROPIN = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"),
                             "systemd", "user", "geckoharbor-backup.timer.d")
 AUTOSTART = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"),
@@ -1184,8 +1185,25 @@ class Window(QtWidgets.QMainWindow):
         self.log_list.setHeaderLabels([T("When"), T("Backup"), T("Result"), T("Copied"), T("Details")])
         self.log_list.setRootIsDecorated(False)
         self.log_list.setAlternatingRowColors(True)
-        self.log_list.setVisible(False)
-        v.addWidget(self.log_list, 1)
+        self.log_list.currentItemChanged.connect(self.show_entry_log)
+        # the selected backup's full log, under the list
+        lower = QtWidgets.QWidget()
+        lv = QtWidgets.QVBoxLayout(lower)
+        lv.setContentsMargins(0, 0, 0, 0)
+        self.log_title = QtWidgets.QLabel()
+        lv.addWidget(self.log_title)
+        self.log_text = QtWidgets.QPlainTextEdit()
+        self.log_text.setReadOnly(True)
+        self.log_text.setLineWrapMode(E(QtWidgets.QPlainTextEdit, "LineWrapMode.NoWrap"))
+        self.log_text.setFont(QtGui.QFontDatabase.systemFont(E(QtGui.QFontDatabase, "SystemFont.FixedFont")))
+        lv.addWidget(self.log_text)
+        self.log_split = QtWidgets.QSplitter(E(QtCore.Qt, "Orientation.Vertical"))
+        self.log_split.addWidget(self.log_list)
+        self.log_split.addWidget(lower)
+        self.log_split.setStretchFactor(0, 1)
+        self.log_split.setStretchFactor(1, 2)
+        self.log_split.setVisible(False)
+        v.addWidget(self.log_split, 1)
         self.log_msg = QtWidgets.QLabel()
         self.log_msg.setWordWrap(True)
         v.addWidget(self.log_msg)
@@ -1201,17 +1219,19 @@ class Window(QtWidgets.QMainWindow):
         self.log_head.setText(T("Backups of this computer, {0}, newest first.", "<b>%s</b>" % html.escape(dev)))
         self.b_reflog.setEnabled(True)
         self.log_list.clear()
+        self.log_entries = []
         try:
             entries = read_history(dev)
         except OSError as e:
-            self.log_list.setVisible(False)
+            self.log_split.setVisible(False)
             self.log_msg.setText("<span style='color:%s'>%s</span>" % (COLORS["bad"], html.escape(
                 T("The log couldn't be loaded: {0}", e.strerror or str(e)), quote=False)))
             return
         if not entries:
-            self.log_list.setVisible(False)
+            self.log_split.setVisible(False)
             self.log_msg.setText(T("No backups of {0} are recorded yet. They appear here after the first backup.", dev))
             return
+        self.log_entries = entries
         color = {"ok": COLORS["ok"], "partial": COLORS["warn"], "failed": COLORS["bad"], "unreachable": COLORS["bad"],
                  "skipped": COLORS["warn"]}
         for e in entries:
@@ -1222,11 +1242,51 @@ class Window(QtWidgets.QMainWindow):
                                             result_name(e.get("result")), copied, str(e.get("message") or "")])
             it.setForeground(2, QtGui.QBrush(QtGui.QColor(color.get(e.get("result"), COLORS["none"]))))
             it.setToolTip(4, str(e.get("message") or ""))
+            it.setData(0, E(QtCore.Qt, "ItemDataRole.UserRole"), len(self.log_list_items()))
             self.log_list.addTopLevelItem(it)
         for i in range(4):
             self.log_list.resizeColumnToContents(i)
-        self.log_list.setVisible(True)
+        self.log_split.setVisible(True)
         self.log_msg.setText(N(len(entries), "1 entry", "{0} entries"))
+        self.log_list.setCurrentItem(self.log_list.topLevelItem(0))     # the newest backup's log
+        self.show_entry_log(self.log_list.topLevelItem(0))
+
+    def log_list_items(self):
+        return [self.log_list.topLevelItem(i) for i in range(self.log_list.topLevelItemCount())]
+
+    def show_entry_log(self, item, _prev=None):
+        """The full log of the backup selected in the list (kept by the engine in logs/<started>.log)."""
+        if item is None:
+            return
+        i = item.data(0, E(QtCore.Qt, "ItemDataRole.UserRole"))
+        if not isinstance(i, int) or i >= len(self.log_entries):
+            return
+        e = self.log_entries[i]
+        t = e.get("finished") or e.get("started")
+        self.log_title.setText("<b>%s</b>" % html.escape(T("Log of the backup on {0}", stamp(t) if t else "")))
+        name = str(e.get("log") or "")
+        path = None
+        if re.match(r"^\d+\.log$", name):
+            path = os.path.join(LOGS_DIR, name)
+        elif i == 0 and e.get("trigger") != "missed":
+            path = LOG                      # the newest backup from before logs were kept: the engine's last log
+        if e.get("trigger") == "missed":
+            self.log_text.setPlainText(str(e.get("message") or ""))
+            return
+        if not path:
+            self.log_text.setPlainText(T("No full log was kept for this backup (only the newest 30 are kept)."))
+            return
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, 2)
+                f.seek(max(0, f.tell() - 2_000_000))     # a very long log: its end
+                text = f.read().decode("utf-8", "replace")
+        except OSError as err:
+            self.log_text.setPlainText(T("No full log was kept for this backup (only the newest 30 are kept).")
+                                       if isinstance(err, FileNotFoundError) else
+                                       T("The log of this backup couldn't be read: {0}", err.strerror or str(err)))
+            return
+        self.log_text.setPlainText(text)
 
     def nas_tab(self):
         w = QtWidgets.QWidget()

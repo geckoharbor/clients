@@ -32,7 +32,7 @@
 # every backup and missed time is a line in history.jsonl there (the Logs tab).
 
 set -u
-VERSION="1.9"
+VERSION="1.10"
 CONF="${XDG_CONFIG_HOME:-$HOME/.config}/geckoharbor-backup/config"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/geckoharbor-backup"
 LOG="$STATE_DIR/last.log"
@@ -53,6 +53,8 @@ STATUS="$STATE_DIR/status.json"
 HISTORY="$STATE_DIR/history.jsonl"          # one line per backup or missed time, newest last (the Logs tab)
 SCHED_STATE="$STATE_DIR/schedule-state"     # HANDLED=<the latest scheduled time covered>
 HISTORY_KEEP=500
+LOGS_DIR="$STATE_DIR/logs"                  # each backup's full log, <started>.log (the Logs tab shows it)
+LOGS_KEEP=30
 GRACE=$((20 * 60))                          # a scheduled backup starting later than this after its time was missed
 NOW() { echo "${GH_NOW:-$(date +%s)}"; }    # GH_NOW: for testing only
 device() {  # this computer's folder on the NAS: its hostname, or linux-<machine id> when it has none of its own
@@ -132,11 +134,19 @@ write_status() {  # result started finished files bytes errors message
         mv -f "$tmp" "$TARGET/.geckoharbor-backup.json" 2>/dev/null
 }
 
-history_add() {  # trigger result started finished files bytes errors message [slot]: one line for the Logs tab
+keep_log() {  # this backup's full log, kept as logs/<started>.log for the Logs tab (the newest LOGS_KEEP); prints its name
+    mkdir -p "$LOGS_DIR" && cp -f "$LOG" "$LOGS_DIR/$STARTED.log" 2>/dev/null || return 0
+    local f
+    for f in $(ls -1 "$LOGS_DIR" | grep -E '^[0-9]+\.log$' | sort -n | head -n -"$LOGS_KEEP"); do rm -f -- "$LOGS_DIR/$f"; done
+    echo "$STARTED.log"
+}
+
+history_add() {  # trigger result started finished files bytes errors message [slot] [log]: one line for the Logs tab
     mkdir -p "$STATE_DIR"
-    printf '{"device":%s,"trigger":%s,"result":%s,"started":%s,"finished":%s,"files":%s,"bytes":%s,"errors":%s,"message":%s,"slot":%s}\n' \
+    local logname=null; [ -n "${10:-}" ] && logname=$(json_str "${10}")
+    printf '{"device":%s,"trigger":%s,"result":%s,"started":%s,"finished":%s,"files":%s,"bytes":%s,"errors":%s,"message":%s,"slot":%s,"log":%s}\n' \
         "$(json_str "$DEVICE")" "$(json_str "$1")" "$(json_str "$2")" "${3:-null}" "${4:-null}" "${5:-0}" "${6:-0}" "${7:-0}" \
-        "$(json_str "$8")" "${9:-null}" >> "$HISTORY" 2>/dev/null || return 0
+        "$(json_str "$8")" "${9:-null}" "$logname" >> "$HISTORY" 2>/dev/null || return 0
     if [ "$(wc -l < "$HISTORY")" -gt $((HISTORY_KEEP + 50)) ]; then
         tail -n "$HISTORY_KEEP" "$HISTORY" > "$HISTORY.tmp" && mv -f "$HISTORY.tmp" "$HISTORY"
     fi
@@ -207,9 +217,9 @@ do_run() {  # [trigger: manual (the default), scheduled or catch-up]
         exit 0                                       # a scheduled or catch-up backup: the running one covers it
     fi
     SLOT=$(prev_slot "$(NOW)")                       # the scheduled time this backup covers when it completes
-    : > "$LOG"
+    echo "GeckoHarbor Backup $VERSION on $DEVICE, $(date '+%Y-%m-%d %H:%M:%S'), started by: $TRIGGER, to //$SERVER/Backup-$NAS_USER ($MODE)" > "$LOG"
     load_language
-    STARTED=$(date +%s)
+    STARTED=$(NOW)                                   # the real time (GH_NOW in tests)
     TOTAL=$(( ${#FOLDERS[@]} + (${#FILES[@]} > 0 ? 1 : 0) ))
     FILES_N=0 BYTES_N=0 ERRORS=0 IDX=0 ITEM=""
     progress connecting "" 0 "$TOTAL" 0 0 0 "$(t "Connecting to {0}" "$SERVER")"
@@ -223,7 +233,7 @@ do_run() {  # [trigger: manual (the default), scheduled or catch-up]
     if [ -z "${GH_TARGET:-}" ] && ! mountpoint -q "$MOUNT"; then
         echo "The NAS share //$SERVER/Backup-$NAS_USER isn't reachable." | tee -a "$LOG"
         progress idle "" 0 "$TOTAL" 0 0 0 "$(t "The NAS {0} wasn't reachable" "$SERVER")" unreachable "$(date +%s)"
-        history_add "$TRIGGER" unreachable "$STARTED" "$(date +%s)" 0 0 0 "$(t "The NAS {0} wasn't reachable" "$SERVER")" "${SLOT:-}"
+        history_add "$TRIGGER" unreachable "$STARTED" "$(date +%s)" 0 0 0 "$(t "The NAS {0} wasn't reachable" "$SERVER")" "${SLOT:-}" "$(keep_log)"
         notify "$(t "Backup didn't run")" "$(t "The NAS {0} isn't reachable. It is tried again at the next scheduled time." "$SERVER")"
         exit 2
     fi
@@ -293,7 +303,7 @@ do_run() {  # [trigger: manual (the default), scheduled or catch-up]
     write_status "$result" "$STARTED" "$finished" "$FILES_N" "$BYTES_N" "$ERRORS" "$msg"
     progress idle "" "$IDX" "$TOTAL" "$FILES_N" "$BYTES_N" "$ERRORS" "${lmsg:-$msg}" "$result" "$finished"
     echo "$result: $msg ($FILES_N files, $BYTES_N bytes copied)" | tee -a "$LOG"
-    history_add "$TRIGGER" "$result" "$STARTED" "$finished" "$FILES_N" "$BYTES_N" "$ERRORS" "${lmsg:-$msg}" "${SLOT:-}"
+    history_add "$TRIGGER" "$result" "$STARTED" "$finished" "$FILES_N" "$BYTES_N" "$ERRORS" "${lmsg:-$msg}" "${SLOT:-}" "$(keep_log)"
     # a backup that copied (even partly) covers the scheduled times up to its start, missed ones included
     [ "$result" != failed ] && [ -n "${SLOT:-}" ] && set_handled "$SLOT"
     case $result in

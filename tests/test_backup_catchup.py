@@ -143,6 +143,19 @@ rc, out = b.engine(slot(4, 9, 40), "catchup"); assert rc == 0, out
 assert [e["trigger"] for e in b.history()] == ["catch-up"]
 print("ok: a catch-up waits until the NAS is reachable")
 
+# every backup's full log is kept (logs/<started>.log, named in the history), the newest LOGS_KEEP
+b = Box("logs", catchup=0)
+b.handled(slot(1))
+for i in range(32):
+    rc, out = b.engine(slot(5, 8) + i * 60, "run"); assert rc == 0, out
+h = b.history()
+assert len(h) == 32 and all(e["log"] == "%d.log" % e["started"] for e in h), h[-1]
+kept = sorted(os.listdir(os.path.join(b.state, "logs")))
+assert len(kept) == 30 and kept[-1] == h[-1]["log"] and h[0]["log"] not in kept, kept
+text = open(os.path.join(b.state, "logs", h[-1]["log"])).read()
+assert text.startswith("GeckoHarbor Backup ") and "started by: manual" in text and "== " + b.src in text and "ok: " in text, text[:300]
+print("ok: each backup's full log is kept, the newest 30")
+
 # hourly: missed times give one catch-up too
 b = Box("hourly", catchup=1, schedule="hourly")
 b.handled(slot(4, 0, 0))
@@ -235,7 +248,7 @@ else:
         "SERVER=nas\nNAS_USER=u\nMOUNT=/mnt/x\nDEVICE=pc-b\nTIME=12:30\nSCHEDULE=daily\nEVERY_HOURS=4\nFOLDERS=( /tmp )\nFILES=( )\nEXCLUDES=( )\n")
     h = [{"device": "pc-a", "trigger": "scheduled", "result": "ok", "started": 100, "finished": 200, "files": 1, "bytes": 1, "message": "A"},
          {"device": "pc-b", "trigger": "scheduled", "result": "ok", "started": slot(2), "finished": slot(2) + 60, "files": 3, "bytes": 3000, "message": "old"},
-         {"device": "pc-b", "trigger": "catch-up", "result": "ok", "started": slot(4, 9), "finished": slot(4, 9) + 60, "files": 2, "bytes": 2000, "message": "new"},
+         {"device": "pc-b", "trigger": "catch-up", "result": "ok", "started": slot(4, 9), "finished": slot(4, 9) + 60, "files": 2, "bytes": 2000, "message": "new", "log": "%d.log" % slot(4, 9)},
          {"device": "pc-b", "trigger": "missed", "result": "skipped", "started": None, "finished": slot(3, 13), "message": "missed"}]
     script = r'''
 import importlib.machinery, importlib.util, json, os, sys
@@ -258,9 +271,12 @@ if step == "logs":
     out["head"] = w.log_head.text()
     out["rows"] = [[w.log_list.topLevelItem(i).text(j) for j in range(5)] for i in range(w.log_list.topLevelItemCount())]
     out["msg"] = w.log_msg.text()
-    out["visible"] = not w.log_list.isHidden()
+    out["visible"] = not w.log_split.isHidden()
+    out["log_title"] = w.log_title.text(); out["log_text"] = w.log_text.toPlainText()
+    w.log_list.setCurrentItem(w.log_list.topLevelItem(2)); out["log_old"] = w.log_text.toPlainText()
+    w.log_list.setCurrentItem(w.log_list.topLevelItem(1)); out["log_missed"] = w.log_text.toPlainText()
     os.remove(hist) if os.path.exists(hist) else None
-    w.show_log(); out["empty"] = w.log_msg.text(); out["empty_visible"] = not w.log_list.isHidden()
+    w.show_log(); out["empty"] = w.log_msg.text(); out["empty_visible"] = not w.log_split.isHidden()
     os.mkdir(hist)                                   # can't be read as a file
     w.show_log(); out["error"] = w.log_msg.text()
     os.rmdir(hist)
@@ -283,6 +299,8 @@ print(json.dumps(out))
     assert "CATCHUP=1" in open(os.path.join(conf, "config")).read()
     again = gui("show")                                                      # a new process, as after a restart
     assert again == {"catchup": True, "cfg": "1"}, again
+    os.makedirs(os.path.join(state, "logs"), exist_ok=True)
+    open(os.path.join(state, "logs", "%d.log" % slot(4, 9)), "w").write("GeckoHarbor Backup 1.9 on pc-b\n== /home/x/Docs -> ...\nsent 1 bytes\n")
     with open(hist, "w") as f:
         for e in h:
             f.write(json.dumps(e) + "\n")
@@ -295,6 +313,9 @@ print(json.dumps(out))
     assert "2026" in logs["rows"][0][0] and "09:" in logs["rows"][0][0], logs["rows"][0]
     assert logs["rows"][1][3] == "" and "2 files" in logs["rows"][0][3], logs["rows"]
     assert logs["msg"] == "3 entries", logs["msg"]
+    assert "Log of the backup on" in logs["log_title"] and "== /home/x/Docs" in logs["log_text"], logs   # the newest, shown at once
+    assert "No full log was kept" in logs["log_old"], logs["log_old"]       # an old one without a kept log
+    assert logs["log_missed"] == "missed", logs["log_missed"]                # a missed backup: what happened
     assert "No backups of pc-b are recorded yet" in logs["empty"] and not logs["empty_visible"], logs
     assert "couldn't be loaded" in logs["error"], logs["error"]
     print("ok: the window: the setting persists; Logs shows the right computer, newest first")

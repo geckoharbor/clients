@@ -143,7 +143,8 @@ function Do-Run([string]$trigger = "manual") {
     $total = @($c.Folders).Count + $(if (@($c.Files).Count) { 1 } else { 0 })
     $st = @{ state = "connecting"; item = ""; index = 0; total = $total; files = 0; bytes = 0; errors = 0; message = (T "Connecting to {0}" $c.Server); started = $started; result = $null; finished = $null }
     Write-GhStatus $st
-    "GeckoHarbor Backup $GhVersion, $(Get-Date)" | Out-File $GhLogFile -Encoding utf8
+    "GeckoHarbor Backup $GhVersion on $env:COMPUTERNAME, $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), started by: $trigger, to $share ($($c.Mode))" | Out-File $GhLogFile -Encoding utf8
+    Get-ChildItem -LiteralPath $GhDir -Filter "robocopy-*.log" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue   # this backup's only
 
     $reachable = $false
     for ($i = 0; $i -lt 6; $i++) {             # after sleep or at sign-in the network can take a moment
@@ -154,7 +155,7 @@ function Do-Run([string]$trigger = "manual") {
         "The NAS share $share isn't reachable." | Out-File $GhLogFile -Append -Encoding utf8
         $st.state = "idle"; $st.result = "unreachable"; $st.finished = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); $st.message = (T "The NAS {0} wasn't reachable" $c.Server)
         Write-GhStatus $st
-        Add-GhHistory $trigger "unreachable" $started $st.finished 0 0 0 $st.message $slot
+        Add-GhHistory $trigger "unreachable" $started $st.finished 0 0 0 $st.message $slot (Save-GhRunLog $started @($GhLogFile))
         exit 2
     }
     New-Item -ItemType Directory -Force -Path $target | Out-Null
@@ -222,7 +223,8 @@ function Do-Run([string]$trigger = "manual") {
     $st.state = "idle"; $st.result = $result; $st.finished = $finished; $st.message = $(if ($lmessage) { $lmessage } else { $message }); $st.files = $copied; $st.bytes = $bytes; $st.item = ""
     Write-GhStatus $st
     "$result : $message ($copied files, $bytes bytes copied)" | Out-File $GhLogFile -Append -Encoding utf8
-    Add-GhHistory $trigger $result $started $finished $copied $bytes $st.errors $st.message $slot
+    $parts = @($GhLogFile) + @(Get-ChildItem -LiteralPath $GhDir -Filter "robocopy-*.log" -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { $_.FullName })
+    Add-GhHistory $trigger $result $started $finished $copied $bytes $st.errors $st.message $slot (Save-GhRunLog $started $parts)
     if ($result -ne "failed") { Set-GhHandled $slot }   # it copied (even partly): it covers the times up to its start
     Write-Host "$result : $message ($copied files, $bytes bytes copied)"
     if ($failed) { exit 1 }

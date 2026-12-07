@@ -280,10 +280,20 @@ function New-Window {
     $ui.refreshLog.Add_Click({ Show-Log })
     $lr.Controls.AddRange(@($ui.showLog, $ui.refreshLog))
     $ui.logList = New-Object Windows.Forms.ListView; $ui.logList.Dock = "Fill"; $ui.logList.View = "Details"; $ui.logList.FullRowSelect = $true
-    $ui.logList.Visible = $false; $ui.logList.ShowItemToolTips = $true
+    $ui.logList.ShowItemToolTips = $true; $ui.logList.MultiSelect = $false; $ui.logList.HideSelection = $false
     foreach ($col in @(@((T "When"), 150), @((T "Backup"), 150), @((T "Result"), 110), @((T "Copied"), 130), @((T "Details"), 400))) { [void]$ui.logList.Columns.Add($col[0], $col[1]) }
+    $ui.logList.Add_SelectedIndexChanged({ Show-EntryLog })
+    # the selected backup's full log, under the list
+    $ui.logTitle = New-Object Windows.Forms.Label; $ui.logTitle.Dock = "Top"; $ui.logTitle.Height = 22
+    $ui.logTitle.Font = New-Object Drawing.Font((Get-GhFontName), 9, [Drawing.FontStyle]::Bold)
+    $ui.logText = New-Object Windows.Forms.TextBox; $ui.logText.Multiline = $true; $ui.logText.ReadOnly = $true; $ui.logText.WordWrap = $false
+    $ui.logText.ScrollBars = "Both"; $ui.logText.Dock = "Fill"; $ui.logText.Font = New-Object Drawing.Font("Consolas", 9)
+    $ui.logSplit = New-Object Windows.Forms.SplitContainer; $ui.logSplit.Dock = "Fill"; $ui.logSplit.Orientation = "Horizontal"
+    $ui.logSplit.Panel1.Controls.Add($ui.logList)
+    $ui.logSplit.Panel2.Controls.Add($ui.logText); $ui.logSplit.Panel2.Controls.Add($ui.logTitle)
+    $ui.logSplit.Visible = $false
     $ui.logMsg = New-Object Windows.Forms.Label; $ui.logMsg.AutoSize = $true; $ui.logMsg.MaximumSize = New-Object Drawing.Size(740, 0)
-    $ll.Controls.Add($ui.logHead, 0, 0); $ll.Controls.Add($lr, 0, 1); $ll.Controls.Add($ui.logList, 0, 2); $ll.Controls.Add($ui.logMsg, 0, 3)
+    $ll.Controls.Add($ui.logHead, 0, 0); $ll.Controls.Add($lr, 0, 1); $ll.Controls.Add($ui.logSplit, 0, 2); $ll.Controls.Add($ui.logMsg, 0, 3)
     $tLogs.Controls.Add($ll)
 
     $tabs.TabPages.AddRange(@($tWhat, $tWhen, $tNas, $tLogs))
@@ -400,18 +410,20 @@ function Show-Log {
     $ui.logHead.Text = T "Backups of this computer, {0}, newest first." $dev
     $ui.refreshLog.Enabled = $true
     $ui.logList.Items.Clear()
+    $script:LogEntries = @()
     try { $entries = Read-GhHistory $dev }
     catch {
-        $ui.logList.Visible = $false; $ui.logMsg.ForeColor = [Drawing.Color]::Firebrick
+        $ui.logSplit.Visible = $false; $ui.logMsg.ForeColor = [Drawing.Color]::Firebrick
         $ui.logMsg.Text = T "The log couldn't be loaded: {0}" $_.Exception.Message
         return
     }
     $ui.logMsg.ForeColor = [Drawing.SystemColors]::ControlText
     if (-not $entries.Count) {
-        $ui.logList.Visible = $false
+        $ui.logSplit.Visible = $false
         $ui.logMsg.Text = T "No backups of {0} are recorded yet. They appear here after the first backup." $dev
         return
     }
+    $script:LogEntries = $entries
     $culture = Get-GhCulture
     foreach ($e in $entries) {
         $t = if ($e.finished) { [int64]$e.finished } else { [int64]$e.started }
@@ -425,8 +437,29 @@ function Show-Log {
         elseif ($e.result -in @("partial", "skipped")) { $it.ForeColor = [Drawing.Color]::DarkGoldenrod }
         [void]$ui.logList.Items.Add($it)
     }
-    $ui.logList.Visible = $true
+    $ui.logSplit.Visible = $true
     $ui.logMsg.Text = N $entries.Count "1 entry" "{0} entries"
+    $ui.logList.Items[0].Selected = $true                 # the newest backup's log
+    Show-EntryLog
+}
+
+function Show-EntryLog {
+    # the full log of the backup selected in the list (kept by the engine in logs\<started>.log)
+    $ui = $script:ui
+    if (-not $ui.logList.SelectedIndices.Count) { return }
+    $i = $ui.logList.SelectedIndices[0]
+    if ($i -ge @($script:LogEntries).Count) { return }
+    $e = @($script:LogEntries)[$i]
+    $t = if ($e.finished) { [int64]$e.finished } else { [int64]$e.started }
+    $when = if ($t) { [DateTimeOffset]::FromUnixTimeSeconds($t).LocalDateTime.ToString("ddd d MMM yyyy HH:mm", (Get-GhCulture)) } else { "" }
+    $ui.logTitle.Text = T "Log of the backup on {0}" $when
+    if ($e.trigger -eq "missed") { $ui.logText.Text = "$($e.message)"; return }
+    $path = $null
+    if ("$($e.log)" -match '^\d+\.log$') { $path = Join-Path $GhLogsDir "$($e.log)" }
+    elseif ($i -eq 0) { $path = $GhLogFile }             # the newest backup from before logs were kept: the last log
+    if (-not $path -or -not (Test-Path -LiteralPath $path)) { $ui.logText.Text = T "No full log was kept for this backup (only the newest 30 are kept)."; return }
+    try { $ui.logText.Text = ((Get-Content -LiteralPath $path -Raw -ErrorAction Stop) -replace "(?<!`r)`n", "`r`n") }
+    catch { $ui.logText.Text = T "The log of this backup couldn't be read: {0}" $_.Exception.Message }
 }
 
 function Update-Dirty {
